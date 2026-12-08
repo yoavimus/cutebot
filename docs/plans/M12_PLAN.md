@@ -14,7 +14,7 @@ Why now: today every post starts from a random photo, so the owner can't steer t
 news, launches or dates. That's the main thing a copywriter would ask for, and M13 onboarding
 will sell it.
 
-Size: about 4 days, one migration (0012).
+Size: about 4.5 days, one migration (0012).
 
 ## Instagram changes the October design
 
@@ -39,6 +39,7 @@ carry a photo and the anchor only steers it, which removes most of the limits we
 - Holiday prompts a week ahead, as a per-brand setting that starts off.
 - `/date` for brand dates.
 - Dated posts publish inside their date window.
+- Unreviewed suggestions expire when the next batch arrives (M12.0).
 
 **Out.**
 - Posts with no image and the text-card renderer (backlog, with X).
@@ -118,11 +119,12 @@ The window is: `event_date − 3 days` up to `event_date`.
 
 | Ticket | What | Size |
 |---|---|---|
+| M12.0 | Expire unreviewed suggestions: each batch sets the older posts still `suggested` to `expired` (new status, no migration), sends one DM, and old card buttons answer "expired" | 0.5 d |
 | M12.1 | Anchors, `/idea`, photo captions as ideas, `<anchor>` prompt block, card line, `/stock` anchors list, migration 0012 | 1.5 d |
 | M12.2 | Photo descriptions at import plus a nightly fill-in, photo picked for each anchor, batch composition (at most half anchored) | 1 d |
 | M12.3 | Calendar setting, `pyluach` holidays, the 7-day ask card, `/date`, queue date windows and expiry | 1.5 d |
 
-Sessions: one Sonnet session for M12.1 and M12.2, then one Opus session for M12.3. M12.3 holds
+Sessions: one Sonnet session for M12.0, M12.1 and M12.2, then one Opus session for M12.3. M12.3 holds
 the date and queue logic, where mistakes are expensive. This follows
 `feedback-session-count-equals-parallelism`.
 
@@ -134,11 +136,21 @@ the date and queue logic, where mistakes are expensive. This follows
 - **Prompt:** an unanchored prompt is identical to today's (snapshot).
 - **Queue:** a post before its window is skipped, a post inside it is published, and an expired one is dropped with the DM.
 - **Calendar:** a frozen date returns the right holidays for an Israeli week; 🚫 stops the next year's ask.
+- **Expiry:** a new batch moves the older `suggested` posts to `expired` and leaves the new batch alone; an expired post's photo is back in the pool; a tap on an expired card answers "expired".
 - **Migration:** 0011 → 0012 → 0011 runs on the scratch Postgres (recipe in project memory).
 
 ## Risks and decisions for you
 
 1. **Brand facts and theme cooldowns are out** (table above). Say so if you still want brand facts as a third kind of anchor.
+**feedback** - why is it out? explain the reasoning shortly
+**→ (On "Brand facts … are out".) Brand facts were the raw material for posts that have no photo; without them the model has nothing concrete to write about. On Instagram every post already has two sources of material: the photo and, from M12, your `/idea`. Pushing a brand fact into every caption on top of that tends to produce brochure copy ("handmade in Jaffa since 2019" on every post). Repeats are already caught by `<recent_posts>` in the learning context. Kept out; if you want facts later, they become a third anchor kind (`fact`) in the same table, about half a day of work.**
+
 2. **The 661 suggested posts have never been reviewed** (prod, today), and the last batch ran on Dec 1. Anchored posts land in the same pile, so an unreviewed idea is never spent. Proposed: a new batch drops the previous batch's posts that are still unreviewed and still `suggested`, setting them to `rejected` with reason "expired". That needs its own small ticket; do you want it in M12?
+**feedback** - ok do that. when or how will the 661 post suggestion expire after the fix is done?
+**→ (On "661 suggested posts".) Added as M12.0, shipped first. When:** the first generation run after the deploy. That run sets every post still `suggested` from older batches (the 661, including pending 🔁 retries) to a new status `expired`, then sends one DM: "Expired 661 unreviewed suggestions; the new batch is below". From then on, each batch expires the one before it. **Changed from my first proposal:** the status is `expired`, not `rejected`, so these posts never count as your rejections in `/status`. The learning loop only reads posts you tapped, so it doesn't see them either way. Their photos go back into the pool. Tapping a button on an old card answers "expired". The status column is a string, so this needs no migration.**
 3. **There are only 12 stock photos.** Matching ideas to photos works best with more photos; the Drive sync from M11 is the way to add them.
+**feedback** - working on it
+**→ (On "only 12 stock photos".) Noted; no change to the plan. Ideas that don't match any photo wait in the queue and the DM asks for a photo, so nothing breaks while the library grows.**
 4. **Holiday list:** Israeli holidays only, as `pyluach` lists them. Each one is asked about separately, and 🚫 silences it for good.
+**feedback** - ok good
+**→ (On "Holiday list".) Kept as written.**
