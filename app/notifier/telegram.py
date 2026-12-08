@@ -709,6 +709,8 @@ async def _cmd_stock(
     keyboard: list[list[dict[str, str]]] = [[_btn("🖼 Browse", "stk:p:0")]]
     if brand.drive_folder_id:
         keyboard[0].append(_btn("🔄 Sync Drive", "con:sync"))
+    else:
+        keyboard[0].append(_btn("📁 Link Drive", "con:drive"))
     for ref in banned[:_LIST_ROWS]:
         data = f"unban:{ref}"
         if len(data.encode()) <= _CALLBACK_DATA_MAX:

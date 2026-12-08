@@ -531,7 +531,7 @@ async def test_unban_callback_and_long_ref_falls_back_to_text(session: AsyncSess
     await session.commit()
     n = _FakeNotifier()
     await process_message(session, n, _msg(_OWNER_ID, "/stock"), _OWNER_SETTINGS)
-    assert [b["callback_data"] for row in n.keyboards[0] for b in row] == ["stk:p:0", "unban:a.jpg"]
+    assert [b["callback_data"] for row in n.keyboards[0] for b in row] == ["stk:p:0", "con:drive", "unban:a.jpg"]
     assert f"/stock unban {long_ref}" in n.messages[0]
 
     await process_callback(session, n, _owner_cb("unban:a.jpg"), _OWNER_SETTINGS)
@@ -1148,7 +1148,7 @@ async def test_stock_menu_has_browse_and_home_warns_when_full(
 ) -> None:
     n = _FakeNotifier()
     await process_message(session, n, _msg(_OWNER_ID, "/stock"), uploads["settings"])
-    assert n.keyboards[-1][0] == [{"text": "🖼 Browse", "callback_data": "stk:p:0"}]
+    assert n.keyboards[-1][0][0] == {"text": "🖼 Browse", "callback_data": "stk:p:0"}
     await process_message(session, n, _msg(_OWNER_ID, "/home"), uploads["settings"])
     assert "Stock volume" not in n.messages[-1]
     monkeypatch.setattr(stock, "disk_usage_pct", lambda settings: 83)
