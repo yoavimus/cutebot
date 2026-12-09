@@ -164,7 +164,31 @@ def build_scheduler(
     async def trash_tick() -> None:
         logger.info("Stock trash purge: %d file(s) removed.", stock.purge_trash(settings))
 
+    async def daily_tick() -> None:
+        """Owner-facing daily housekeeping (M12): expire stale suggestions, one DM each."""
+        async with sessionmaker() as session:
+            tenants = await brands.all_brands(session)
+        for brand in tenants:
+            try:
+                async with sessionmaker() as session:
+                    n = await review.expire_suggestions(session, brand.id)
+                if n:
+                    await notifier.for_brand(brand).send_message(
+                        f"⌛ Expired {n} unreviewed suggestion{'s' if n != 1 else ''} "
+                        "(older than the limit in /schedule)."
+                    )
+            except Exception:
+                logger.exception("Daily job failed for brand %s.", brand.id)
+
     scheduler.posting_tick = posting_tick
+    scheduler.add_job(
+        daily_tick,
+        # a waking hour, not next to the 03:30 purge: this one DMs the owner
+        CronTrigger(hour=8, minute=0, timezone=tz),
+        id="daily",
+        replace_existing=True,
+        misfire_grace_time=3600,
+    )
     scheduler.add_job(
         trash_tick,
         CronTrigger(hour=3, minute=30, timezone=tz),

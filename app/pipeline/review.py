@@ -8,9 +8,9 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Sequence
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app import brands, learning, llm, prefs
@@ -32,7 +32,13 @@ async def send_for_review(posts: Sequence[Post], notifier: Notifier) -> None:
             logger.exception("Failed to send post %s for review.", post.id)
 
 
-_TERMINAL = {PostStatus.PUBLISHING, PostStatus.PUBLISHED, PostStatus.FAILED}
+# EXPIRED is frozen too: a tap on an old card must not revive it (M12.0).
+_TERMINAL = {
+    PostStatus.PUBLISHING,
+    PostStatus.PUBLISHED,
+    PostStatus.FAILED,
+    PostStatus.EXPIRED,
+}
 
 
 # verdict → (Feedback.decision, resulting status). 📚 Keep is an approval signal; its
@@ -103,6 +109,34 @@ async def handle_decision(
     await session.refresh(post)
     logger.info("Post %s -> %s.", post_id, post.status)
     return post
+
+
+async def expire_suggestions(
+    session: AsyncSession, brand_id: int, now: datetime | None = None
+) -> int:
+    """Set the brand's ``suggested`` posts older than its ``expire_days`` to ``expired``.
+
+    Returns how many expired. ``never`` expires nothing. No Feedback row: an expiry is not
+    the owner's verdict, so learning and the reject counts never see it.
+    """
+    days = await prefs.expire_days(session, brand_id)
+    if days is None:
+        return 0
+    cutoff = (now or datetime.now(UTC)) - timedelta(days=days)
+    result = await session.execute(
+        update(Post)
+        .where(
+            Post.brand_id == brand_id,
+            Post.status == PostStatus.SUGGESTED,
+            Post.created_at < cutoff,
+        )
+        .values(status=PostStatus.EXPIRED)
+    )
+    await session.commit()
+    n = int(getattr(result, "rowcount", 0) or 0)
+    if n:
+        logger.info("Expired %d unreviewed suggestion(s) for brand %s.", n, brand_id)
+    return n
 
 
 async def retry_child(session: AsyncSession, brand_id: int, post_id: int) -> Post | None:

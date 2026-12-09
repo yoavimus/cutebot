@@ -28,6 +28,9 @@ class PostStatus(StrEnum):
     # 📚 Keep (M9): approved for learning only. Never queued, never published; promoting it
     # to APPROVED goes through handle_decision like any approval.
     KEPT = "kept"
+    # M12.0: never reviewed within the brand's ``expire_days``, or a dated post past its
+    # date. Not a rejection: no Feedback row, and its photo is back in the pool.
+    EXPIRED = "expired"
 
 
 class Decision(StrEnum):

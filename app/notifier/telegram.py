@@ -90,7 +90,7 @@ _COMMANDS: list[tuple[str, str, str, str]] = [
     ("Library", "stock", "", "[unban <file>] — counts, banned list"),
     ("Library", "drive", "", "[folder link] — link a shared Google Drive folder"),
     ("Library", "sync", "", "— import new photos from the Drive folder now"),
-    ("Settings", "schedule", "", "[post 12:00,18:00 | generate 09:00 | reset]"),
+    ("Settings", "schedule", "", "[post 12:00,18:00 | generate 09:00 | expire 7 | reset]"),
     ("Settings", "mode", "", "[learning|live] — learning: ✅ = Keep, nothing posts"),
     ("Settings", "distill", "", "— from recent feedback"),
     ("Settings", "brand", "", "— show the current brand text"),
@@ -323,7 +323,10 @@ class TelegramNotifier:
             if almost:
                 row.insert(0, _btn("🔁 Retry", f"retry:{pid}"))
         else:
-            label = "✅ Published" if post.status == PostStatus.PUBLISHED else f"[{post.status}]"
+            label = {
+                PostStatus.PUBLISHED: "✅ Published",
+                PostStatus.EXPIRED: "⌛ Expired",
+            }.get(post.status, f"[{post.status}]")
             row = []
         await self._edit_card(cb_message, label, [row] if row else [])
 
@@ -552,6 +555,7 @@ _BRAND_SHOW_LIMIT = 3500  # inside Telegram's 4096-char cap, with the <pre> wrap
 _DISTILL_DIFF_LIMIT = 3000  # keeps rationale + diff inside Telegram's 4096-char message cap
 _EDITABLE = (PostStatus.SUGGESTED, PostStatus.APPROVED)
 _TERMINAL_CB = {PostStatus.PUBLISHING, PostStatus.PUBLISHED, PostStatus.FAILED}
+_CARD_VERBS = {"approve", "keep", "reject", "almost", "reason", "almostr", "fix"}
 
 
 # ─────────────────────────────── status helper ───────────────────────────────
@@ -821,7 +825,7 @@ async def _set_mode(
 
 _SCHEDULE_USAGE = (
     "Usage: /schedule · /schedule post 12:00,18:00 (1–6 HH:MM) · "
-    '/schedule generate 09:00 | "0 9 * * 1-5" · /schedule reset'
+    '/schedule generate 09:00 | "0 9 * * 1-5" · /schedule expire 7|never · /schedule reset'
 )
 
 
@@ -833,8 +837,10 @@ _PICK_HOURS = range(7, 23)  # the hour grid: 07…22, four per row
 _SIMPLE_CRON = re.compile(r"^0 (\d{1,2}) \* \* \*$")
 
 
-def _schedule_keyboard(slots: list[tuple[int, int]], cron: str) -> list[list[dict[str, str]]]:
-    """Tap-to-edit: ✖ per slot, + Add slot, generation hour, reset.
+def _schedule_keyboard(
+    slots: list[tuple[int, int]], cron: str, expire: int | None = prefs.EXPIRE_DEFAULT
+) -> list[list[dict[str, str]]]:
+    """Tap-to-edit: ✖ per slot, + Add slot, generation hour, expiry, reset.
     ponytail: buttons work in whole hours; minutes still go through the typed command."""
     rows = [
         [_btn(f"✖ {h:02d}:{m:02d}", f"sch:del:{h:02d}{m:02d}") for h, m in slots[i : i + 3]]
@@ -843,6 +849,13 @@ def _schedule_keyboard(slots: list[tuple[int, int]], cron: str) -> list[list[dic
     m = _SIMPLE_CRON.match(cron)
     gen = f"⏰ Generate {int(m[1]):02d}:00" if m else "⏰ Generate at…"
     rows.append([_btn("＋ Add slot", "sch:pick:add"), _btn(gen, "sch:pick:gen")])
+    current = prefs.NEVER if expire is None else str(expire)
+    rows.append(
+        [
+            _btn(f"⌛ {v}{_tick(v == current)}", f"sch:exp:{v}")
+            for v in prefs.EXPIRE_CHOICES
+        ]
+    )
     rows.append([_btn("↺ Reset to defaults", "sch:reset")])
     return rows
 
@@ -868,9 +881,11 @@ async def _schedule_view(
         job_id = f"posting-{hh:02d}{mm:02d}"
         if job_id in runs:
             lines.append(f"  {hh:02d}:{mm:02d} next: {_fmt_next(runs[job_id])}")
+    expire = await prefs.expire_days(session, brand.id)
+    lines.append(f"expire unreviewed after: {'never' if expire is None else f'{expire} days'}")
     if await prefs.mode(session, brand.id) == prefs.LEARNING:
         lines.append("🎓 learning mode — slots are paused")
-    return "\n".join(lines), _schedule_keyboard(slots, cron)
+    return "\n".join(lines), _schedule_keyboard(slots, cron, expire)
 
 
 async def _cmd_schedule(
@@ -904,6 +919,11 @@ async def _cmd_schedule(
         await prefs.set(session, brand.id, prefs.GENERATION_CRON, cron)
         if scheduler is not None:
             sched.reschedule_generation(scheduler, cron, tz)
+    elif sub == "expire":
+        if rest.lower() not in prefs.EXPIRE_CHOICES and not (rest.isdigit() and int(rest) > 0):
+            await notifier.send_message(_SCHEDULE_USAGE)
+            return
+        await prefs.set(session, brand.id, prefs.EXPIRE_DAYS, rest.lower())
     elif sub == "reset":
         await prefs.delete(session, brand.id, prefs.POSTING_SLOTS)
         await prefs.delete(session, brand.id, prefs.GENERATION_CRON)
@@ -926,7 +946,8 @@ async def _schedule_callback(
     settings: Settings,
 ) -> None:
     """``sch:view`` / ``sch:pick:add|gen`` / ``sch:add:H`` / ``sch:del:HHMM`` / ``sch:gen:H`` /
-    ``sch:reset`` — every edit is replayed through ``_cmd_schedule`` so one path applies it."""
+    ``sch:exp:<3|7|14|never>`` / ``sch:reset`` — every edit is replayed through
+    ``_cmd_schedule`` so one path applies it."""
     what, _, val = arg.partition(":")
     slots = await prefs.posting_slots(session, brand.id, settings)
     args, toast = "", ""
@@ -949,6 +970,9 @@ async def _schedule_callback(
         args, toast = f"post {prefs.format_slots(keep)}", f"Removed {val[:2]}:{val[2:]}"
     elif what == "gen" and val.isdigit():
         args, toast = f"generate {int(val):02d}:00", f"Generating daily at {int(val):02d}:00"
+    elif what == "exp" and val in prefs.EXPIRE_CHOICES:
+        args = f"expire {val}"
+        toast = "Never expire" if val == prefs.NEVER else f"Expire after {val} days"
     elif what == "reset":
         args, toast = "reset", "Back to env defaults"
     elif what != "view":
@@ -1500,6 +1524,15 @@ async def process_callback(
     ):
         await _console_callback(session, notifier, brand, cb, settings)
         return
+
+    # ── a tap on an expired card (M12.0) changes nothing ──
+    verb, _, raw = data.partition(":")
+    if verb in _CARD_VERBS and (pid := raw.split(":")[0]).isdigit():
+        old = await review.own_post(session, brand.id, int(pid))
+        if old is not None and old.status == PostStatus.EXPIRED:
+            await notifier.answer_callback(cb["id"], "Expired")
+            await notifier.mark_decided(cb["message"], old)
+            return
 
     # ── Step 1: ❌ / 🤏 tap → show reason picker ─────────────────────────────
     if data.startswith(("reject:", "almost:")):
