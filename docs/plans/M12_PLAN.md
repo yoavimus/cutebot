@@ -2,7 +2,7 @@
 
 > Tickets: **CUT-81** (epic) · **CUT-82** M12.0 expire unreviewed · **CUT-83** M12.1 anchors + `/idea` ·
 > **CUT-84** M12.2 photo descriptions + anchor-steered pick · **CUT-85** M12.3 calendar + queue windows.
-> Branch `m12-anchors`. Kickoff: `docs/plans/M12_KICKOFF.md`. Notes below are answered and final.
+> Branch `m12-anchors`. Kickoff (one Opus conversation): `docs/plans/M12_KICKOFF.md`. Notes below are answered and final.
 > Source: `docs/issues/next_steps_13_10_2026.md` item 6 and the ROADMAP M12 row.
 
 ## Goal
@@ -126,9 +126,8 @@ The window is: `event_date − 3 days` up to `event_date`.
 | M12.2 | Photo descriptions at import plus a nightly fill-in, photo picked for each anchor, batch composition (at most half anchored) | 1 d |
 | M12.3 | Calendar setting, `pyluach` holidays, the 7-day ask card, `/date`, queue date windows and expiry | 1.5 d |
 
-Sessions: one Sonnet session for M12.0, M12.1 and M12.2, then one Opus session for M12.3. M12.3 holds
-the date and queue logic, where mistakes are expensive. This follows
-`feedback-session-count-equals-parallelism`.
+One Opus conversation for all four tickets and the close-out. The tickets share files and run
+in order, and implementation runs on Opus, so a second conversation would add nothing.
 
 ## Tests
 
