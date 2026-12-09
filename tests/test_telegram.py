@@ -370,7 +370,7 @@ async def test_set_my_commands_owner_scope(fake_http: type[_FakeHttp]) -> None:
     assert method == "setMyCommands"
     assert body["scope"] == {"type": "chat", "chat_id": str(_OWNER_ID)}
     cmds = [c["command"] for c in body["commands"]]
-    assert cmds == ["console", "status", "generate", "idea", "help"]
+    assert cmds == ["console", "status", "generate", "idea", "date", "help"]
     assert all(len(c["description"]) <= 32 for c in body["commands"])
 
 

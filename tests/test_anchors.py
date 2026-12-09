@@ -392,3 +392,144 @@ async def test_describe_missing_fills_rows_and_register_describes(
     (tmp_path / "new.jpg").write_bytes(b"new")
     new = await stock.register(session, brand, tmp_path / "new.jpg", "telegram", "f", s)
     assert new is not None and new.description == "desc new.jpg"
+
+
+# ─────────────────────────────── M12.3 calendar + queue windows ──────────────
+
+
+def test_israeli_holidays_for_a_frozen_week() -> None:
+    from app.holidays import holidays_starting
+
+    week = [date(2027, 10, 9) + timedelta(d) for d in range(8)]  # Sat 9 … Sat 16 Oct 2027
+    found = {d: [e.key for e in holidays_starting(d)] for d in week}
+    assert found[date(2027, 10, 11)] == ["h:Yom Kippur"]
+    assert found[date(2027, 10, 16)] == ["h:Succos"]
+    assert sum(len(v) for v in found.values()) == 2  # fasts excluded, no 2nd-day repeats
+    # Israel keeps one day of Shavuos (the diaspora's second day is not a holiday here)
+    assert holidays_starting(date(2027, 6, 11))[0].key == "h:Shavuos"
+    assert holidays_starting(date(2027, 6, 12)) == []
+    assert [e.key for e in holidays_starting(date(2027, 12, 25))] == ["h:Chanuka"]
+    assert holidays_starting(date(2027, 12, 26)) == []  # day 2 of Chanuka is not asked
+
+
+async def test_calendar_asks_once_and_never_stops_next_year(session: AsyncSession) -> None:
+    from app import holidays
+    from app.scheduler import holidays_card
+
+    today = date(2027, 12, 18)
+    assert await holidays.to_ask(session, 1, today) == []  # calendar starts off
+    await prefs.set(session, 1, holidays.CALENDAR, "on")
+    [ev] = await holidays.to_ask(session, 1, today)
+    assert (ev.key, ev.when, ev.text) == ("h:Chanuka", date(2027, 12, 25), "Chanuka / חנוכה")
+    assert await holidays.to_ask(session, 1, today) == []  # asked already this year
+
+    text, rows = holidays_card(ev)
+    assert text.startswith("🕎 Chanuka / חנוכה in 7 days")
+    data = [b["callback_data"] for b in rows[0]]
+    assert data == [f"cal:{w}:h:Chanuka:20271225" for w in ("1", "2", "no", "never")]
+    assert all(len(d.encode()) <= 64 for d in data)
+
+    n = _FakeNotifier()
+    await process_callback(session, n, _tap(data[3]), Settings())
+    assert n.toasts[-1][1].startswith("🚫")
+    assert n.controls[-1][1] == []  # buttons gone
+    # Chanuka 2028 starts Dec 13: a week before, it stays silent
+    assert await holidays.to_ask(session, 1, date(2028, 12, 6)) == []
+
+
+async def test_calendar_yes_creates_holiday_anchor_once(session: AsyncSession) -> None:
+    n = _FakeNotifier()
+    for _ in range(2):  # a double tap must not add a second anchor
+        await process_callback(session, n, _tap("cal:2:h:Chanuka:20271225"), Settings())
+    live = await anchors.live(session, 1)
+    assert [(a.kind, a.text, a.event_date, left) for a, left in live] == [
+        ("holiday", "Chanuka / חנוכה", date(2027, 12, 25), 2)
+    ]
+    assert n.toasts[-1][1] == "✅ 2 posts coming"
+    await process_callback(session, n, _tap("cal:1:h:Chanuka:20271201"), Settings())
+    assert n.toasts[-1][1] == "Gone"  # a forged key/date pair is refused
+    await process_callback(session, n, _tap("cal:no:h:Succos:20271016"), Settings())
+    assert n.toasts[-1][1] == "❌ Skipped" and len(await anchors.live(session, 1)) == 1
+
+
+async def test_date_command_repeats_yearly(session: AsyncSession) -> None:
+    from app import holidays
+
+    n = _FakeNotifier()
+    s = Settings()
+    await _cmd(session, n, "/date 2025-03-02 our 3rd birthday", s)
+    assert "every year" in n.messages[-1] and "calendar is off" in n.messages[-1]
+    await _cmd(session, n, "/date tomorrow party", s)
+    assert n.messages[-1].startswith("Usage: /date")
+    await prefs.set(session, 1, holidays.CALENDAR, "on")
+    [ev] = await holidays.to_ask(session, 1, date(2027, 2, 23))
+    assert ev.text == "our 3rd birthday" and ev.when == date(2027, 3, 2)
+    await process_callback(session, n, _tap(f"cal:1:{ev.key}:20270302"), s)
+    due = await anchors.due(session, 1, date(2027, 2, 23))
+    assert [(a.kind, a.text, a.event_date) for a in due] == [
+        ("holiday", "our 3rd birthday", date(2027, 3, 2))
+    ]
+
+
+async def test_schedule_calendar_toggle(session: AsyncSession) -> None:
+    from app import holidays
+
+    n = _FakeNotifier()
+    await _cmd(session, n, "/schedule", Settings())
+    assert "calendar: off" in n.messages[-1]
+    flat = [b["callback_data"] for row in n.keyboards[-1] or [] for b in row]
+    assert "sch:cal:on" in flat
+    await process_callback(session, n, _tap("sch:cal:on"), Settings())
+    assert await prefs.get(session, 1, holidays.CALENDAR) == "on"
+    assert "calendar: on" in n.messages[-1]
+
+
+async def test_queue_date_window_skip_publish_and_expire(session: AsyncSession) -> None:
+    from app.pipeline import publish, queue
+    from app.publishers.base import PublishResult
+
+    class _Ok:
+        name = "ok"
+
+        async def publish(self, session: AsyncSession, post: Post) -> PublishResult:
+            return PublishResult(network="ok", ok=True)
+
+    today = date(2027, 12, 18)
+    h = await anchors.add(
+        session, 1, AnchorKind.HOLIDAY, "Chanuka", event_date=date(2027, 12, 25)
+    )
+    dated = _post(status=PostStatus.APPROVED, queue_position=1, anchor_id=h.id)
+    plain = _post(status=PostStatus.APPROVED, queue_position=2)
+    session.add_all([dated, plain])
+    await session.commit()
+
+    assert (await queue.peek_next(session, 1, today)) is plain  # window opens Dec 22
+    assert (await queue.peek_next(session, 1, date(2027, 12, 22))) is dated
+    assert (await queue.peek_next(session, 1, date(2027, 12, 25))) is dated
+    assert (await queue.peek_next(session, 1, date(2027, 12, 26))) is plain
+
+    assert await queue.expire_past(session, 1, date(2027, 12, 25)) == []
+    gone = await queue.expire_past(session, 1, date(2027, 12, 26))
+    assert gone == [dated] and dated.status == PostStatus.EXPIRED
+    assert dated.queue_position is None
+
+    # inside the window the slot publishes the dated post
+    dated2 = _post(status=PostStatus.APPROVED, queue_position=0, anchor_id=h.id)
+    session.add(dated2)
+    await session.commit()
+    monkey_today = date(2027, 12, 23)
+    assert (await queue.peek_next(session, 1, monkey_today)) is dated2
+    out = await publish._do_publish(session, dated2, [_Ok()])
+    assert out.status == PostStatus.PUBLISHED
+
+
+async def test_scheduler_registers_m12_jobs(session: AsyncSession) -> None:
+    from app.scheduler import build_scheduler
+
+    class _N:
+        def for_brand(self, b: object) -> _N:
+            return self
+
+    s = build_scheduler(None, _N(), Settings())  # type: ignore[arg-type]
+    ids = {j.id for j in s.get_jobs()}
+    assert {"daily", "describe-stock", "trash-purge", "generation"} <= ids

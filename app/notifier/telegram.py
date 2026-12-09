@@ -28,7 +28,7 @@ import logging
 import re
 import sys
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -37,11 +37,20 @@ import httpx
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app import anchors, brands, distill, drive, learning, prefs, stock
+from app import anchors, brands, distill, drive, holidays, learning, prefs, stock
 from app import scheduler as sched
 from app.config import Settings, get_settings
 from app.llm import CaptionError
-from app.models import AnchorKind, BannedImage, Brand, Decision, Post, PostStatus, StockImage
+from app.models import (
+    Anchor,
+    AnchorKind,
+    BannedImage,
+    Brand,
+    Decision,
+    Post,
+    PostStatus,
+    StockImage,
+)
 from app.pipeline import queue, review
 from app.pipeline.review import apply_edit, handle_decision
 from app.render import image_path, render_full_caption
@@ -88,10 +97,16 @@ _COMMANDS: list[tuple[str, str, str, str]] = [
     ("Pipeline", "postnow", "", "[id] — publish next, or post #id"),
     ("Pipeline", "requeue", "", "<id> — put a failed post back in the queue"),
     ("Library", "idea", "Idea", "[text] — a post will be about it; no text lists ideas"),
+    ("Library", "date", "Date", "YYYY-MM-DD <text> — a yearly brand date to post about"),
     ("Library", "stock", "", "[unban <file>] — counts, anchors, banned list"),
     ("Library", "drive", "", "[folder link] — link a shared Google Drive folder"),
     ("Library", "sync", "", "— import new photos from the Drive folder now"),
-    ("Settings", "schedule", "", "[post 12:00,18:00 | generate 09:00 | expire 7 | reset]"),
+    (
+        "Settings",
+        "schedule",
+        "",
+        "[post 12:00,18:00 | generate 09:00 | expire 7 | calendar on | reset]",
+    ),
     ("Settings", "mode", "", "[learning|live] — learning: ✅ = Keep, nothing posts"),
     ("Settings", "distill", "", "— from recent feedback"),
     ("Settings", "brand", "", "— show the current brand text"),
@@ -848,7 +863,8 @@ async def _set_mode(
 
 _SCHEDULE_USAGE = (
     "Usage: /schedule · /schedule post 12:00,18:00 (1–6 HH:MM) · "
-    '/schedule generate 09:00 | "0 9 * * 1-5" · /schedule expire 7|never · /schedule reset'
+    '/schedule generate 09:00 | "0 9 * * 1-5" · /schedule expire 7|never · '
+    "/schedule calendar on|off · /schedule reset"
 )
 
 
@@ -861,7 +877,10 @@ _SIMPLE_CRON = re.compile(r"^0 (\d{1,2}) \* \* \*$")
 
 
 def _schedule_keyboard(
-    slots: list[tuple[int, int]], cron: str, expire: int | None = prefs.EXPIRE_DEFAULT
+    slots: list[tuple[int, int]],
+    cron: str,
+    expire: int | None = prefs.EXPIRE_DEFAULT,
+    calendar: bool = False,
 ) -> list[list[dict[str, str]]]:
     """Tap-to-edit: ✖ per slot, + Add slot, generation hour, expiry, reset.
     ponytail: buttons work in whole hours; minutes still go through the typed command."""
@@ -879,6 +898,8 @@ def _schedule_keyboard(
             for v in prefs.EXPIRE_CHOICES
         ]
     )
+    state, flip = ("on", "off") if calendar else ("off", "on")
+    rows.append([_btn(f"📅 Calendar: {state}", f"sch:cal:{flip}")])
     rows.append([_btn("↺ Reset to defaults", "sch:reset")])
     return rows
 
@@ -906,9 +927,15 @@ async def _schedule_view(
             lines.append(f"  {hh:02d}:{mm:02d} next: {_fmt_next(runs[job_id])}")
     expire = await prefs.expire_days(session, brand.id)
     lines.append(f"expire unreviewed after: {'never' if expire is None else f'{expire} days'}")
+    calendar = await prefs.get(session, brand.id, holidays.CALENDAR, "off") == "on"
+    lines.append(
+        "calendar: on — asks a week before holidays and /date dates"
+        if calendar
+        else "calendar: off"
+    )
     if await prefs.mode(session, brand.id) == prefs.LEARNING:
         lines.append("🎓 learning mode — slots are paused")
-    return "\n".join(lines), _schedule_keyboard(slots, cron, expire)
+    return "\n".join(lines), _schedule_keyboard(slots, cron, expire, calendar)
 
 
 async def _cmd_schedule(
@@ -947,6 +974,11 @@ async def _cmd_schedule(
             await notifier.send_message(_SCHEDULE_USAGE)
             return
         await prefs.set(session, brand.id, prefs.EXPIRE_DAYS, rest.lower())
+    elif sub == "calendar":
+        if rest.lower() not in ("on", "off"):
+            await notifier.send_message(_SCHEDULE_USAGE)
+            return
+        await prefs.set(session, brand.id, holidays.CALENDAR, rest.lower())
     elif sub == "reset":
         await prefs.delete(session, brand.id, prefs.POSTING_SLOTS)
         await prefs.delete(session, brand.id, prefs.GENERATION_CRON)
@@ -969,7 +1001,7 @@ async def _schedule_callback(
     settings: Settings,
 ) -> None:
     """``sch:view`` / ``sch:pick:add|gen`` / ``sch:add:H`` / ``sch:del:HHMM`` / ``sch:gen:H`` /
-    ``sch:exp:<3|7|14|never>`` / ``sch:reset`` — every edit is replayed through
+    ``sch:exp:<3|7|14|never>`` / ``sch:cal:on|off`` / ``sch:reset`` — every edit is replayed through
     ``_cmd_schedule`` so one path applies it."""
     what, _, val = arg.partition(":")
     slots = await prefs.posting_slots(session, brand.id, settings)
@@ -996,6 +1028,8 @@ async def _schedule_callback(
     elif what == "exp" and val in prefs.EXPIRE_CHOICES:
         args = f"expire {val}"
         toast = "Never expire" if val == prefs.NEVER else f"Expire after {val} days"
+    elif what == "cal" and val in ("on", "off"):
+        args, toast = f"calendar {val}", f"Calendar {val}"
     elif what == "reset":
         args, toast = "reset", "Back to env defaults"
     elif what != "view":
@@ -1140,6 +1174,71 @@ async def _cmd_idea(
     await notifier.send_message("Ideas waiting for a post:\n" + "\n".join(lines))
 
 
+async def _cmd_date(
+    session: AsyncSession, notifier: TelegramNotifier, brand: Brand, args: str, settings: Settings
+) -> None:
+    """``/date YYYY-MM-DD <text>`` adds a yearly brand date the calendar asks about."""
+    raw, _, text = args.partition(" ")
+    try:
+        when = date.fromisoformat(raw)
+    except ValueError:
+        await notifier.send_message("Usage: /date 2027-03-02 our 3rd birthday")
+        return
+    if not text.strip():
+        await notifier.send_message("Usage: /date 2027-03-02 our 3rd birthday")
+        return
+    await anchors.add(session, brand.id, AnchorKind.DATE, text.strip(), event_date=when)
+    reply = f"📅 Saved: {text.strip()} on {when:%d %b}, every year. I'll ask a week before."
+    if await prefs.get(session, brand.id, holidays.CALENDAR, "off") != "on":
+        reply += " The calendar is off — turn it on in /schedule."
+    await notifier.send_message(reply)
+
+
+async def _calendar_callback(
+    session: AsyncSession, notifier: TelegramNotifier, brand: Brand, cb: dict, arg: str
+) -> None:
+    """``cal:<1|2|no|never>:<key>:<yyyymmdd>`` — the answer to a calendar ask card."""
+    what, _, rest = arg.partition(":")
+    key, _, ymd = rest.rpartition(":")
+    try:
+        when = datetime.strptime(ymd, "%Y%m%d").date()
+    except ValueError:
+        return
+    if what == "never":
+        await prefs.set(session, brand.id, holidays.NEVER_PREFIX + key, "1")
+        result = "🚫 Won't ask about this again"
+    elif what in ("1", "2"):
+        text = None
+        if key.startswith("h:"):
+            text = holidays.holiday_text(key, when)
+        elif key.removeprefix("d:").isdigit():
+            row = await session.get(Anchor, int(key.removeprefix("d:")))
+            text = row.text if row is not None and row.brand_id == brand.id else None
+        if text is None:
+            await notifier.answer_callback(cb["id"], "Gone")
+            return
+        dup = await session.scalar(
+            select(Anchor.id).where(
+                Anchor.brand_id == brand.id,
+                Anchor.kind == AnchorKind.HOLIDAY,
+                Anchor.text == text,
+                Anchor.event_date == when,
+                Anchor.deleted_at.is_(None),
+            )
+        )
+        if dup is None:
+            await anchors.add(
+                session, brand.id, AnchorKind.HOLIDAY, text, event_date=when, uses_left=int(what)
+            )
+        result = f"✅ {what} post{'s' if what == '2' else ''} coming"
+    elif what == "no":
+        result = "❌ Skipped"
+    else:
+        return
+    await notifier.answer_callback(cb["id"], result)
+    await notifier.edit_control(cb["message"], f"{cb['message'].get('text', '')}\n\n{result}", [])
+
+
 _DRIVE_OFF = "Google Drive is not set up on this server (GOOGLE_SERVICE_ACCOUNT_JSON is blank)."
 
 
@@ -1216,6 +1315,7 @@ _HANDLERS: dict[str, Any] = {
     "/pending": _cmd_pending,
     "/stock": _cmd_stock,
     "/idea": _cmd_idea,
+    "/date": _cmd_date,
     "/drive": _cmd_drive,
     "/sync": _cmd_sync,
     "/schedule": _cmd_schedule,
@@ -1575,7 +1675,8 @@ async def process_callback(
 
     # ── console buttons (/queue, /stock, /mode): state-changing, so owner-gated ──
     if data.startswith(
-        ("con:", "gen:", "pend:", "sch:", "postnow:", "drop:", "unban:", "mode:", "stk:", "anc:")
+        ("con:", "gen:", "pend:", "sch:", "postnow:", "drop:", "unban:", "mode:", "stk:")
+        + ("anc:", "cal:")
     ):
         await _console_callback(session, notifier, brand, cb, settings)
         return
@@ -1736,6 +1837,9 @@ async def _console_callback(
     action, _, arg = cb.get("data", "").partition(":")
     if action == "stk":  # the browser sends its own messages; never routed into the console card
         await _browse_callback(session, notifier, brand, cb, arg, settings)
+        return
+    if action == "cal":
+        await _calendar_callback(session, notifier, brand, cb, arg)
         return
     notifier = _card_or_chat(notifier, cb, session, brand)
     if action == "sch":
