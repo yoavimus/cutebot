@@ -24,7 +24,8 @@ def _stubs(monkeypatch: pytest.MonkeyPatch) -> None:
     _contexts.clear()
 
     async def fake_caption(
-        brand: str, image_path: Path, settings: Settings, context: LearningContext | None = None
+        brand: str, image_path: Path, settings: Settings, context: LearningContext | None = None,
+        anchor: str | None = None,
     ) -> PostSuggestion:
         _contexts.append(context)
         return PostSuggestion(

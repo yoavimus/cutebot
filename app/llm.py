@@ -40,7 +40,7 @@ Here are the brand guidelines (the source of truth for voice, rules, and themes)
 <brand_guidelines>
 {brand}
 </brand_guidelines>
-{learning}
+{learning}{anchor}
 The attached image is the post's visual. Write a caption grounded in what you actually see in
 the image — never invent a different scene. Write the caption in native-quality Hebrew (the
 primary language; this is a hard quality gate, not a translation) and in English, both in the
@@ -57,9 +57,22 @@ Return a JSON object of this exact shape:
 """
 
 
-def _user_prompt(brand: str, context: LearningContext | None) -> str:
+_ANCHOR_BLOCK = """
+<anchor>
+This post must be about: {subject}. Connect it honestly to what the photo shows; if they
+don't fit, say so in rationale.
+</anchor>
+"""
+
+
+def _user_prompt(brand: str, context: LearningContext | None, anchor: str | None = None) -> str:
+    """``anchor`` (M12) is the post's subject; None renders exactly the unanchored prompt."""
     block = render(context)
-    return _USER_TEMPLATE.format(brand=brand, learning=f"\n{block}\n" if block else "")
+    return _USER_TEMPLATE.format(
+        brand=brand,
+        learning=f"\n{block}\n" if block else "",
+        anchor=_ANCHOR_BLOCK.format(subject=anchor) if anchor else "",
+    )
 
 
 def _provider_key(s: Settings) -> str | None:
@@ -173,11 +186,13 @@ async def caption_image(
     image_path: Path,
     settings: Settings,
     context: LearningContext | None = None,
+    anchor: str | None = None,
 ) -> PostSuggestion:
     """Caption ``image_path`` (vision) in the brand's voice. One call per image.
 
     ``context`` (M8) adds the owner's approved posts / reject hints / recent posts to the
-    prompt; ``None`` or empty renders exactly the pre-M8 prompt.
+    prompt; ``None`` or empty renders exactly the pre-M8 prompt. ``anchor`` (M12) is what
+    the post must be about.
     """
     if not _has_provider_key(settings):
         logger.warning("No LLM provider key configured — returning a stub suggestion.")
@@ -189,7 +204,7 @@ async def caption_image(
         {
             "role": "user",
             "content": [
-                {"type": "text", "text": _user_prompt(brand, context)},
+                {"type": "text", "text": _user_prompt(brand, context, anchor)},
                 {"type": "image_url", "image_url": {"url": f"data:{mime_type};base64,{b64}"}},
             ],
         },

@@ -8,14 +8,17 @@ status plus a ``Batch`` provenance row.
 from __future__ import annotations
 
 import logging
+from datetime import datetime
 from decimal import Decimal
+from pathlib import Path
+from zoneinfo import ZoneInfo
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app import brands, learning, llm, stock
+from app import anchors, brands, learning, llm, stock
 from app.config import get_settings
 from app.llm import CaptionError
-from app.models import Batch, Brand, Post, PostStatus
+from app.models import Anchor, Batch, Brand, Post, PostStatus
 
 logger = logging.getLogger(__name__)
 
@@ -37,6 +40,11 @@ async def generate_batch(
 
     context = await learning.build_context(session, brand.id, settings)
     images = await stock.select_images(session, brand, size, settings)
+    today = datetime.now(ZoneInfo(settings.schedule_tz)).date()
+    due = await anchors.due(session, brand.id, today)
+    picks: list[tuple[Path, Anchor | None]] = [
+        (image, due[i] if i < len(due) else None) for i, image in enumerate(images)
+    ]
 
     batch = Batch(
         brand_id=brand.id,
@@ -49,9 +57,10 @@ async def generate_batch(
 
     stock_dir = settings.stock_images_dir
     posts: list[Post] = []
-    for image in images:
+    for image, anchor in picks:
+        subject = anchors.prompt_text(anchor) if anchor else None
         try:
-            s = await llm.caption_image(brand_text, image, settings, context)
+            s = await llm.caption_image(brand_text, image, settings, context, anchor=subject)
         except CaptionError as exc:
             logger.warning("Skipping image %s: %s", image.name, exc)
             continue
@@ -69,6 +78,7 @@ async def generate_batch(
             cost_usd=None if cost is None else Decimal(f"{cost:.6f}"),
             status=PostStatus.SUGGESTED,
             batch_id=batch.id,
+            anchor_id=anchor.id if anchor else None,
         )
         session.add(post)
         posts.append(post)

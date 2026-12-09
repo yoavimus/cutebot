@@ -54,7 +54,8 @@ class _FailPublisher:
 @pytest.fixture(autouse=True)
 def _stub_llm(monkeypatch: pytest.MonkeyPatch) -> None:
     async def fake_caption_image(
-        brand: str, image_path: Path, settings: Settings, context: object = None
+        brand: str, image_path: Path, settings: Settings, context: object = None,
+        anchor: object = None,
     ) -> PostSuggestion:
         return PostSuggestion(
             caption_he=f"כיתוב {image_path.name}",
@@ -195,7 +196,8 @@ async def test_generate_skips_failed_image_keeps_good_ones(
     call_count = 0
 
     async def flaky_caption(
-        brand: str, image_path: Path, settings: Settings, context: object = None
+        brand: str, image_path: Path, settings: Settings, context: object = None,
+        anchor: object = None,
     ) -> PostSuggestion:
         nonlocal call_count
         call_count += 1
@@ -218,7 +220,8 @@ async def test_generate_all_failed_returns_empty_batch(
     session: AsyncSession, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     async def always_fail(
-        brand: str, image_path: Path, settings: Settings, context: object = None
+        brand: str, image_path: Path, settings: Settings, context: object = None,
+        anchor: object = None,
     ) -> PostSuggestion:
         raise CaptionError("simulated total failure")
 

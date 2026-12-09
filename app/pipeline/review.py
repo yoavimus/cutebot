@@ -13,7 +13,7 @@ from datetime import UTC, datetime, timedelta
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app import brands, learning, llm, prefs
+from app import anchors, brands, learning, llm, prefs
 from app.config import Settings
 from app.models import Brand, Decision, Feedback, Post, PostStatus
 from app.notifier.base import Notifier
@@ -168,7 +168,10 @@ async def retry(
 
     context = await learning.build_context(session, brand.id, settings)
     context.retry_of = learning.NearMiss(caption_he=post.caption_he, reason=last.reason)
-    s = await llm.caption_image(brands.text(brand), image_path(post, settings), settings, context)
+    subject = anchors.prompt_text(post.anchor) if post.anchor else None
+    s = await llm.caption_image(
+        brands.text(brand), image_path(post, settings), settings, context, anchor=subject
+    )
     new = Post(
         brand_id=brand.id,
         image_ref=post.image_ref,
@@ -179,6 +182,7 @@ async def retry(
         status=PostStatus.SUGGESTED,
         batch_id=post.batch_id,
         retry_of=post.id,
+        anchor_id=post.anchor_id,  # a 🔁 retry keeps the anchor
     )
     session.add(new)
     await session.commit()

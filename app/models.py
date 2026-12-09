@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from decimal import Decimal
 from enum import StrEnum
 
-from sqlalchemy import DateTime, ForeignKey, Index, Numeric, String, Text
+from sqlalchemy import Date, DateTime, ForeignKey, Index, Numeric, String, Text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.db import Base
@@ -38,6 +38,29 @@ class Decision(StrEnum):
     REJECT = "reject"
     # 🤏 Almost (M9): liked the direction, flawed execution. The post ends REJECTED.
     ALMOST = "almost"
+
+
+class AnchorKind(StrEnum):
+    IDEA = "idea"  # /idea or a photo caption
+    DATE = "date"  # /date — a yearly brand date; the calendar asks about it, never posted as is
+    HOLIDAY = "holiday"  # a ✅ on a calendar card (holiday or brand date) for one occurrence
+
+
+class Anchor(Base):
+    """What a post must be about (M12). Spent when ``uses_left`` of its posts are committed
+    (approved/kept), counted like ``stock._pools`` counts image refs — never on generation."""
+
+    __tablename__ = "anchors"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    brand_id: Mapped[int] = mapped_column(ForeignKey("brands.id"), index=True)
+    kind: Mapped[AnchorKind] = mapped_column(String(16))
+    text: Mapped[str] = mapped_column(Text)
+    event_date: Mapped[date | None] = mapped_column(Date, default=None)
+    image_ref: Mapped[str | None] = mapped_column(Text, default=None)  # the photo it came with
+    uses_left: Mapped[int] = mapped_column(default=1)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+    deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), default=None)
 
 
 class Brand(Base):
@@ -119,6 +142,11 @@ class Post(Base):
     # 🔁 Retry (M9): the 🤏 Almost'd post this one re-captions (same image).
     retry_of: Mapped[int | None] = mapped_column(ForeignKey("posts.id"), default=None, index=True)
 
+    # M12: what this post is about. Joined on load: the card and the retry prompt read it
+    # outside a query, where an async lazy load would fail.
+    anchor_id: Mapped[int | None] = mapped_column(ForeignKey("anchors.id"), default=None)
+    anchor: Mapped[Anchor | None] = relationship(lazy="joined")
+
     feedback: Mapped[list[Feedback]] = relationship(back_populates="post")
 
 
@@ -190,3 +218,6 @@ class StockImage(Base):
     sha256: Mapped[str] = mapped_column(String(64))
     imported_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
     deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), default=None)
+    # M12.2: one vision sentence, used to match an anchor to a photo.
+    description: Mapped[str | None] = mapped_column(Text, default=None)
+    described_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), default=None)

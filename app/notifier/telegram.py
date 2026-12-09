@@ -37,11 +37,11 @@ import httpx
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app import brands, distill, drive, learning, prefs, stock
+from app import anchors, brands, distill, drive, learning, prefs, stock
 from app import scheduler as sched
 from app.config import Settings, get_settings
 from app.llm import CaptionError
-from app.models import BannedImage, Brand, Decision, Post, PostStatus
+from app.models import AnchorKind, BannedImage, Brand, Decision, Post, PostStatus, StockImage
 from app.pipeline import queue, review
 from app.pipeline.review import apply_edit, handle_decision
 from app.render import image_path, render_full_caption
@@ -87,7 +87,8 @@ _COMMANDS: list[tuple[str, str, str, str]] = [
     ("Pipeline", "generate", "Generate", "[n] — draft n posts now"),
     ("Pipeline", "postnow", "", "[id] — publish next, or post #id"),
     ("Pipeline", "requeue", "", "<id> — put a failed post back in the queue"),
-    ("Library", "stock", "", "[unban <file>] — counts, banned list"),
+    ("Library", "idea", "Idea", "[text] — a post will be about it; no text lists ideas"),
+    ("Library", "stock", "", "[unban <file>] — counts, anchors, banned list"),
     ("Library", "drive", "", "[folder link] — link a shared Google Drive folder"),
     ("Library", "sync", "", "— import new photos from the Drive folder now"),
     ("Settings", "schedule", "", "[post 12:00,18:00 | generate 09:00 | expire 7 | reset]"),
@@ -142,7 +143,7 @@ class TelegramNotifier:
         if not self._settings.telegram_bot_token or not self._chat_id:
             logger.warning("Telegram not configured — skipping send for post %s.", post.id)
             return
-        caption = render_full_caption(post, self._settings)
+        caption = _card_body(post, self._settings)
         photo_path = image_path(post, self._settings)
         keyboard = {
             "inline_keyboard": [
@@ -415,7 +416,7 @@ class TelegramNotifier:
 
     async def show_edited(self, chat_id: int, card_id: int, post: Post) -> None:
         """Re-render the review card with the final caption + ``✅ Approved (edited)``."""
-        body = f"{render_full_caption(post, self._settings)}\n\n✅ Approved (edited)"
+        body = f"{_card_body(post, self._settings)}\n\n✅ Approved (edited)"
         keyboard = {
             "inline_keyboard": [
                 [
@@ -456,6 +457,12 @@ class TelegramNotifier:
         if not almost:  # the image was fine by definition on an Almost
             last.insert(0, _btn("🚫 Ban image", f"reason:{post_id}:{_BAN_REASON}"))
         await self._edit_card(cb_message, "What's off?" if almost else "Why reject?", [chips, last])
+
+
+def _card_body(post: Post, settings: Settings) -> str:
+    """The review card's text: the anchor line (M12), then the publishable caption."""
+    caption = render_full_caption(post, settings)
+    return f"{anchors.label(post.anchor)}\n\n{caption}" if post.anchor else caption
 
 
 def _btn(text: str, data: str) -> dict[str, str]:
@@ -715,6 +722,19 @@ async def _cmd_stock(
         keyboard[0].append(_btn("🔄 Sync Drive", "con:sync"))
     else:
         keyboard[0].append(_btn("📁 Link Drive", "con:drive"))
+    live = await anchors.live(session, brand.id)
+    n_ideas = sum(a.kind == AnchorKind.IDEA for a, _ in live)
+    lines.append(f"{c['total']} images · {n_ideas} ideas · {len(live) - n_ideas} dates")
+    if live:
+        lines.append("<b>Anchors</b>")
+        trash = []
+        for i, (a, left) in enumerate(live[:_LIST_ROWS], 1):
+            note = "yearly" if a.kind == AnchorKind.DATE else f"{left} left"
+            lines.append(f"{i}. {e(anchors.label(a))} ({note})")
+            trash.append(_btn(f"🗑 {i}", f"anc:del:{a.id}"))
+        keyboard += [trash[j : j + 5] for j in range(0, len(trash), 5)]
+        if len(live) > _LIST_ROWS:
+            lines.append(f"… +{len(live) - _LIST_ROWS} more anchors")
     for ref in banned[:_LIST_ROWS]:
         data = f"unban:{ref}"
         if len(data.encode()) <= _CALLBACK_DATA_MAX:
@@ -1098,6 +1118,25 @@ async def _cmd_brand(
     await notifier.send_message(body, html=True)
 
 
+async def _cmd_idea(
+    session: AsyncSession, notifier: TelegramNotifier, brand: Brand, args: str, settings: Settings
+) -> None:
+    """``/idea <text>`` adds an idea; bare ``/idea`` lists the active ones."""
+    if args:
+        await anchors.add(session, brand.id, AnchorKind.IDEA, args)
+        await notifier.send_message(f"💡 Saved — an upcoming post will be about: {args}")
+        return
+    ideas = [(a, n) for a, n in await anchors.live(session, brand.id) if a.kind == "idea"]
+    if not ideas:
+        await notifier.send_message(
+            "No ideas yet. /idea <text>, or send a photo with a caption, and a post will be "
+            "about it."
+        )
+        return
+    lines = [f"💡 {a.text} ({n} left)" for a, n in ideas]
+    await notifier.send_message("Ideas waiting for a post:\n" + "\n".join(lines))
+
+
 _DRIVE_OFF = "Google Drive is not set up on this server (GOOGLE_SERVICE_ACCOUNT_JSON is blank)."
 
 
@@ -1173,6 +1212,7 @@ _HANDLERS: dict[str, Any] = {
     "/requeue": _cmd_requeue,
     "/pending": _cmd_pending,
     "/stock": _cmd_stock,
+    "/idea": _cmd_idea,
     "/drive": _cmd_drive,
     "/sync": _cmd_sync,
     "/schedule": _cmd_schedule,
@@ -1203,6 +1243,7 @@ class _Album:
     saved: int = 0
     dupes: int = 0
     failed: int = 0
+    idea: str = ""
     timer: asyncio.Task[None] | None = None
 
 
@@ -1210,13 +1251,14 @@ class _Album:
 _albums: dict[str, _Album] = {}
 
 
-def _upload_summary(saved: int, dupes: int, failed: int = 0) -> str:
+def _upload_summary(saved: int, dupes: int, failed: int = 0, idea: str = "") -> str:
     parts = [f"Saved {saved} photo{'s' if saved != 1 else ''}"]
     if dupes:
         parts.append(f"{dupes} duplicate{'s' if dupes != 1 else ''} skipped")
     if failed:
         parts.append(f"{failed} failed")
-    return ", ".join(parts)
+    text = ", ".join(parts)
+    return f"{text}\n💡 Idea saved: {idea}" if idea else text
 
 
 async def _download_telegram_file(
@@ -1238,7 +1280,9 @@ async def _flush_album(group: str, notifier: TelegramNotifier, delay: float) -> 
     await asyncio.sleep(delay)
     album = _albums.pop(group, None)
     if album is not None:
-        await notifier.send_message(_upload_summary(album.saved, album.dupes, album.failed))
+        await notifier.send_message(
+            _upload_summary(album.saved, album.dupes, album.failed, album.idea)
+        )
 
 
 async def _handle_upload(
@@ -1258,6 +1302,7 @@ async def _handle_upload(
     group = msg.get("media_group_id")
 
     saved = dupe = failed = 0
+    row: StockImage | None = None
     got = await _download_telegram_file(settings, notifier, file_id)
     if got is None:
         failed = 1
@@ -1277,13 +1322,20 @@ async def _handle_upload(
         await session.commit()
         saved, dupe = int(row is not None), int(row is None and not failed)
 
+    # A caption makes the photo an idea (M12.1); an album carries it on one item.
+    idea = (msg.get("caption") or "").strip()
+    if idea:
+        ref = row.image_ref if row is not None else None
+        await anchors.add(session, brand.id, AnchorKind.IDEA, idea, image_ref=ref)
+
     if not group:
         if failed:
             await notifier.send_message("Failed to import that file.")
         else:
-            await notifier.send_message(_upload_summary(saved, dupe))
+            await notifier.send_message(_upload_summary(saved, dupe, idea=idea))
         return
     album = _albums.setdefault(group, _Album())
+    album.idea = album.idea or idea
     album.saved, album.dupes, album.failed = (
         album.saved + saved,
         album.dupes + dupe,
@@ -1520,7 +1572,7 @@ async def process_callback(
 
     # ── console buttons (/queue, /stock, /mode): state-changing, so owner-gated ──
     if data.startswith(
-        ("con:", "gen:", "pend:", "sch:", "postnow:", "drop:", "unban:", "mode:", "stk:")
+        ("con:", "gen:", "pend:", "sch:", "postnow:", "drop:", "unban:", "mode:", "stk:", "anc:")
     ):
         await _console_callback(session, notifier, brand, cb, settings)
         return
@@ -1676,7 +1728,8 @@ async def process_callback(
 async def _console_callback(
     session: AsyncSession, notifier: TelegramNotifier, brand: Brand, cb: dict, settings: Settings
 ) -> None:
-    """``con:<cmd>`` / ``postnow:<id>`` / ``drop:<id>`` / ``unban:<ref>`` / ``mode:<…>``."""
+    """``con:<cmd>`` / ``postnow:<id>`` / ``drop:<id>`` / ``unban:<ref>`` / ``mode:<…>`` /
+    ``anc:del:<id>``."""
     action, _, arg = cb.get("data", "").partition(":")
     if action == "stk":  # the browser sends its own messages; never routed into the console card
         await _browse_callback(session, notifier, brand, cb, arg, settings)
@@ -1723,6 +1776,11 @@ async def _console_callback(
     elif action == "mode" and arg in (prefs.LEARNING, prefs.LIVE):
         await notifier.answer_callback(cb["id"], f"Mode → {arg}")
         await _set_mode(session, notifier, brand, arg)
+    elif action == "anc":
+        what, _, raw = arg.partition(":")
+        ok = what == "del" and raw.isdigit() and await anchors.delete(session, brand.id, int(raw))
+        await notifier.answer_callback(cb["id"], "🗑 Removed" if ok else "Already gone")
+        await _cmd_stock(session, notifier, brand, "", settings)
     elif action == "mode" and arg == "cancel":
         await notifier.answer_callback(cb["id"], "Cancelled")
 

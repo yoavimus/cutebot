@@ -131,7 +131,8 @@ _OWNER_SETTINGS = Settings(
 @pytest.fixture(autouse=True)
 def _stub_llm(monkeypatch: pytest.MonkeyPatch) -> None:
     async def fake_caption(
-        brand: str, image_path: Path, settings: Settings, context: object = None
+        brand: str, image_path: Path, settings: Settings, context: object = None,
+        anchor: object = None,
     ) -> PostSuggestion:
         return PostSuggestion(
             caption_he="כיתוב",
@@ -369,7 +370,7 @@ async def test_set_my_commands_owner_scope(fake_http: type[_FakeHttp]) -> None:
     assert method == "setMyCommands"
     assert body["scope"] == {"type": "chat", "chat_id": str(_OWNER_ID)}
     cmds = [c["command"] for c in body["commands"]]
-    assert cmds == ["console", "status", "generate", "help"]
+    assert cmds == ["console", "status", "generate", "idea", "help"]
     assert all(len(c["description"]) <= 32 for c in body["commands"])
 
 

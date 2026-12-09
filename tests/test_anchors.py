@@ -2,16 +2,18 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
+import pytest
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app import brands, prefs, stock
+from app import anchors, brands, llm, prefs, stock
 from app.config import Settings
-from app.models import Post, PostStatus
+from app.models import Anchor, AnchorKind, Post, PostStatus
 from app.notifier.telegram import process_callback, process_message
-from app.pipeline import review
+from app.pipeline import generate, review
+from app.schemas import PostSuggestion
 from tests.test_telegram import _FakeNotifier
 
 _OWNER = 42
@@ -116,3 +118,154 @@ async def test_schedule_expire_row(session: AsyncSession) -> None:
     await process_callback(session, n, _tap("sch:exp:never"), s)
     assert await prefs.expire_days(session, 1) is None
     assert "expire unreviewed after: never" in n.messages[-1]
+
+
+# ─────────────────────────────── M12.1 anchors ───────────────────────────────
+
+# sha256 of the pre-M12 prompts (app/llm.py at a41f743) for the inputs below
+_UNANCHORED_SHA = "e070dcadb0e3ff17e9b6da51db5b6e4864dba526fa0dba48d3c987ef9c0ad13d"
+
+
+def test_unanchored_prompt_is_unchanged() -> None:
+    from hashlib import sha256
+
+    from app import llm
+    from app.learning import LearningContext
+
+    ctx = LearningContext(recent=["פוסט"], reject_hints={"voice": 1})
+    snap = sha256((llm._user_prompt("B", None) + llm._user_prompt("B", ctx)).encode()).hexdigest()
+    assert snap == _UNANCHORED_SHA
+    anchored = llm._user_prompt("B", None, "winter collection")
+    assert "<anchor>\nThis post must be about: winter collection." in anchored
+
+
+async def _idea(session: AsyncSession, text: str = "winter", **kw: object) -> Anchor:
+    return await anchors.add(session, 1, AnchorKind.IDEA, text, **kw)  # type: ignore[arg-type]
+
+
+async def test_anchor_spent_on_approve_returned_on_reject_kept_by_retry(
+    session: AsyncSession,
+) -> None:
+    a = await _idea(session)
+    today = _NOW.date()
+    p = _post(anchor_id=a.id)
+    session.add(p)
+    await session.commit()
+    assert [x.id for x in await anchors.due(session, 1, today)] == [a.id]  # suggested ≠ spent
+
+    await review.handle_decision(session, 1, p.id, "approve")
+    assert await anchors.due(session, 1, today) == []
+    await review.handle_decision(session, 1, p.id, "almost")
+    assert [x.id for x in await anchors.due(session, 1, today)] == [a.id]  # given back
+
+    retry = _post(anchor_id=a.id, retry_of=p.id)  # what review.retry writes
+    session.add(retry)
+    await session.commit()
+    assert await anchors.due(session, 1, today) == []  # the pending retry keeps it
+
+
+async def test_retry_carries_anchor_into_prompt(
+    session: AsyncSession, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    seen: list[object] = []
+
+    async def caption(*a: object, anchor: object = None, **k: object) -> PostSuggestion:
+        seen.append(anchor)
+        return PostSuggestion(caption_he="ה", caption_en="e", visual_concept="v", rationale="r")
+
+    monkeypatch.setattr(llm, "caption_image", caption)
+    a = await _idea(session, "sale")
+    p = _post(anchor_id=a.id)
+    session.add(p)
+    await session.commit()
+    await review.handle_decision(session, 1, p.id, "almost")
+    new = await review.retry(
+        session, await brands.default(session), p.id, Settings(stock_images_dir=str(tmp_path))
+    )
+    assert new is not None and new.anchor_id == a.id and seen == ["sale"]
+
+
+async def test_generate_attaches_due_anchor(
+    session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen: list[object] = []
+
+    async def caption(*a: object, anchor: object = None, **k: object) -> PostSuggestion:
+        seen.append(anchor)
+        return PostSuggestion(caption_he="ה", caption_en="e", visual_concept="v", rationale="r")
+
+    async def select_images(*a: object, **k: object) -> list[Path]:
+        return [Path("a.jpg"), Path("b.jpg")]
+
+    monkeypatch.setattr(llm, "caption_image", caption)
+    monkeypatch.setattr(stock, "select_images", select_images)
+    a = await _idea(session, "launch")
+    posts = await generate.generate_batch(session, await brands.default(session), n=2)
+    assert sorted(seen, key=str) == [None, "launch"]
+    assert sorted((p.anchor_id or 0) for p in posts) == [0, a.id]
+    anchored = next(p for p in posts if p.anchor_id)
+    assert anchored.anchor is not None and anchored.anchor.text == "launch"
+
+
+async def test_idea_command_and_card_line(session: AsyncSession) -> None:
+    n = _FakeNotifier()
+    s = Settings()
+    await _cmd(session, n, "/idea", s)
+    assert n.messages[-1].startswith("No ideas yet")
+    await _cmd(session, n, "/idea new winter collection", s)
+    await _cmd(session, n, "/idea", s)
+    assert "💡 new winter collection (1 left)" in n.messages[-1]
+
+    from app.notifier.telegram import _card_body
+
+    a = (await anchors.live(session, 1))[0][0]
+    p = _post(anchor_id=a.id)
+    session.add(p)
+    await session.commit()
+    await session.refresh(p)
+    assert _card_body(p, s).startswith("💡 new winter collection\n\n")
+    plain = _post()
+    assert not _card_body(plain, s).startswith("💡")
+    h = Anchor(kind=AnchorKind.HOLIDAY, text="Chanuka", event_date=date(2027, 12, 25))
+    assert anchors.label(h) == "🕎 Chanuka · Dec 25"
+
+
+async def test_stock_lists_anchors_and_trash_deletes(session: AsyncSession, tmp_path: Path) -> None:
+    s = Settings(stock_images_dir=str(tmp_path))
+    await _idea(session, "one")
+    await anchors.add(session, 1, AnchorKind.DATE, "birthday", event_date=date(2027, 3, 2))
+    n = _FakeNotifier()
+    await _cmd(session, n, "/stock", s)
+    assert "0 images · 1 ideas · 1 dates" in n.messages[-1]
+    assert "1. 💡 one (1 left)" in n.messages[-1]
+    assert "📅 birthday · Mar 02 (yearly)" in n.messages[-1]
+    rows = n.keyboards[-1] or []
+    trash = [b["callback_data"] for row in rows for b in row if b["text"].startswith("🗑")]
+    assert len(trash) == 2
+    await process_callback(session, n, _tap(trash[0]), s)
+    assert n.toasts[-1][1] == "🗑 Removed"
+    assert [a.text for a, _ in await anchors.live(session, 1)] == ["birthday"]
+    await process_callback(session, n, _tap(trash[0]), s)
+    assert n.toasts[-1][1] == "Already gone"
+
+
+async def test_photo_caption_becomes_idea_tied_to_photo(
+    session: AsyncSession, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from app.notifier import telegram as tg
+
+    async def download(*a: object) -> tuple[bytes, str]:
+        return b"\xff\xd8\xffjpeg-bytes", "photos/file_1.jpg"
+
+    monkeypatch.setattr(tg, "_download_telegram_file", download)
+    s = Settings(stock_images_dir=str(tmp_path))
+    n = _FakeNotifier()
+    msg = {
+        "chat": {"id": _OWNER},
+        "photo": [{"file_id": "f1"}],
+        "caption": "winter collection arrived",
+    }
+    await process_message(session, n, msg, s)
+    live = await anchors.live(session, 1)
+    assert [(a.text, a.image_ref) for a, _ in live] == [("winter collection arrived", "file_1.jpg")]
+    assert "💡 Idea saved: winter collection arrived" in n.messages[-1]
