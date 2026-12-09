@@ -135,10 +135,11 @@ def build_scheduler(
             try:
                 async with sessionmaker() as session:
                     to_owner = notifier.for_brand(brand)
-                    posts = await generate.generate_batch(session, brand)
+                    waiting: list[str] = []
+                    posts = await generate.generate_batch(session, brand, waiting=waiting)
                     await review.send_for_review(posts, to_owner)
                     warning = await stock.low_stock_message(
-                        session, brand, settings, len(posts), settings.batch_size
+                        session, brand, settings, len(posts), settings.batch_size, waiting
                     )
                     if warning:
                         await to_owner.send_message(warning)
@@ -164,6 +165,18 @@ def build_scheduler(
     async def trash_tick() -> None:
         logger.info("Stock trash purge: %d file(s) removed.", stock.purge_trash(settings))
 
+    async def describe_tick() -> None:
+        """Nightly: describe photos that have no description yet (M12.2)."""
+        async with sessionmaker() as session:
+            tenants = await brands.all_brands(session)
+        for brand in tenants:
+            try:
+                async with sessionmaker() as session:
+                    n = await stock.describe_missing(session, brand, settings)
+                logger.info("Described %d photo(s) for brand %s.", n, brand.id)
+            except Exception:
+                logger.exception("Describing photos failed for brand %s.", brand.id)
+
     async def daily_tick() -> None:
         """Owner-facing daily housekeeping (M12): expire stale suggestions, one DM each."""
         async with sessionmaker() as session:
@@ -181,6 +194,13 @@ def build_scheduler(
                 logger.exception("Daily job failed for brand %s.", brand.id)
 
     scheduler.posting_tick = posting_tick
+    scheduler.add_job(
+        describe_tick,
+        CronTrigger(hour=3, minute=45, timezone=tz),
+        id="describe-stock",
+        replace_existing=True,
+        misfire_grace_time=3600,
+    )
     scheduler.add_job(
         daily_tick,
         # a waking hour, not next to the 03:30 purge: this one DMs the owner

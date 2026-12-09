@@ -25,8 +25,9 @@ from PIL import Image
 from sqlalchemy import and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.anchors import prompt_text
 from app.config import Settings
-from app.models import BannedImage, Brand, Post, PostStatus, StockImage
+from app.models import Anchor, BannedImage, Brand, Post, PostStatus, StockImage
 
 logger = logging.getLogger(__name__)
 
@@ -117,16 +118,27 @@ def summary_line(c: dict[str, int]) -> str:
 
 
 async def low_stock_message(
-    session: AsyncSession, brand: Brand, settings: Settings, got: int, wanted: int
+    session: AsyncSession,
+    brand: Brand,
+    settings: Settings,
+    got: int,
+    wanted: int,
+    waiting: list[str] | None = None,
 ) -> str | None:
-    """Owner-facing text when a batch came back short because the unused pool ran dry."""
-    if got >= wanted:
-        return None
-    c = await counts(session, brand, settings)
-    return (
-        f"Only {got} of {wanted} generated — {summary_line(c)}.\n"
-        "Send photos to this chat to add them to the stock library (send as file for full quality)."
-    )
+    """Owner-facing text when a batch came back short because the unused pool ran dry, or
+    when a due anchor found no fitting photo (M12.2)."""
+    lines = [
+        f"No photo fits '{text}' — send one with that caption."
+        for text in dict.fromkeys(waiting or [])
+    ]
+    if got < wanted:
+        c = await counts(session, brand, settings)
+        lines[:0] = [
+            f"Only {got} of {wanted} generated — {summary_line(c)}.",
+            "Send photos to this chat to add them to the stock library "
+            "(send as file for full quality).",
+        ]
+    return "\n".join(lines) or None
 
 
 async def ban_image(session: AsyncSession, brand_id: int, image_ref: str) -> None:
@@ -172,12 +184,18 @@ def unique_path(directory: Path, name: str) -> Path:
 
 
 async def register(
-    session: AsyncSession, brand: Brand, path: Path, source: str, source_id: str | None
+    session: AsyncSession,
+    brand: Brand,
+    path: Path,
+    source: str,
+    source_id: str | None,
+    settings: Settings | None = None,
 ) -> StockImage | None:
     """The one way a file enters the library (``path`` is already inside the brand's dir).
 
     Hashes the file as received; a hash the brand already has → the new file is removed and
-    ``None`` returned. HEIC/HEIF is converted to JPEG in place. Caller commits.
+    ``None`` returned. HEIC/HEIF is converted to JPEG in place. With ``settings`` the photo is
+    also described (M12.2, one vision call). Caller commits.
     """
     sha = hashlib.sha256(path.read_bytes()).hexdigest()
     dup = await session.scalar(
@@ -200,9 +218,106 @@ async def register(
     row = StockImage(
         brand_id=brand.id, image_ref=ref, source=source, source_id=source_id, sha256=sha
     )
-    await session.merge(row)  # a deleted/re-imported ref replaces its old row
+    row = await session.merge(row)  # a deleted/re-imported ref replaces its old row
     await session.flush()
+    if settings is not None:
+        await describe(row, settings)
     return row
+
+
+async def describe(row: StockImage, settings: Settings) -> bool:
+    """Fill ``row.description`` with one vision sentence. False (row untouched) on failure,
+    so the nightly fill retries it. Caller commits."""
+    from app import llm  # circular: llm imports this module for load_image_b64
+
+    try:
+        row.description = await llm.describe_image(
+            Path(settings.stock_images_dir) / row.image_ref, settings
+        )
+    except Exception:  # noqa: BLE001 — a description is a nice-to-have; never block an import
+        logger.exception("Could not describe %s.", row.image_ref)
+        return False
+    row.described_at = datetime.now(UTC)
+    return True
+
+
+DESCRIBE_LIMIT = 50  # per nightly run; each is a paid vision call
+
+
+async def describe_missing(
+    session: AsyncSession, brand: Brand, settings: Settings, limit: int = DESCRIBE_LIMIT
+) -> int:
+    """Describe up to ``limit`` of the brand's on-disk photos that have no description yet.
+    Commits after each one. Returns how many were described."""
+    await backfill_manual(session, brand, settings)
+    on_disk = set(brand_refs(settings, brand))
+    rows = (
+        await session.scalars(
+            select(StockImage)
+            .where(
+                StockImage.brand_id == brand.id,
+                StockImage.deleted_at.is_(None),
+                StockImage.description.is_(None),
+            )
+            .order_by(StockImage.imported_at)
+        )
+    ).all()
+    n = 0
+    for row in [r for r in rows if r.image_ref in on_disk][:limit]:
+        if await describe(row, settings):
+            n += 1
+        await session.commit()
+    return n
+
+
+async def unused_refs(session: AsyncSession, brand: Brand, settings: Settings) -> list[str]:
+    """The brand's photos neither committed nor banned (the pool ``select_images`` draws from)."""
+    stock_dir = Path(settings.stock_images_dir)
+    images, committed, banned = await _pools(session, brand, settings)
+    refs = [str(p.relative_to(stock_dir)) for p in images]
+    return [r for r in refs if r not in committed | banned]
+
+
+async def pick_for_anchor(
+    session: AsyncSession,
+    brand: Brand,
+    settings: Settings,
+    anchor: Anchor,
+    taken: set[str],
+) -> Path | None:
+    """The photo for an anchored post (M12.2), or None when nothing fits (the anchor waits).
+
+    1. The photo the idea came with, while it is unused, not banned and not in ``taken``.
+    2. Else one text call over the unused photos' stored descriptions. Undescribed ones are
+       described first, at most ``DESCRIBE_LIMIT`` per call.
+    ponytail: every unused description goes into one prompt; past ~300 photos pre-filter by
+    keywords from the anchor text before the call.
+    """
+    from app import llm  # circular: llm imports this module for load_image_b64
+
+    root = Path(settings.stock_images_dir)
+    pool = [r for r in await unused_refs(session, brand, settings) if r not in taken]
+    if anchor.image_ref in pool:
+        return root / anchor.image_ref
+    if not pool:
+        return None
+    described = await _descriptions(session, brand.id, pool)
+    if len(described) < len(pool):
+        await describe_missing(session, brand, settings)
+        described = await _descriptions(session, brand.id, pool)
+    ref = await llm.pick_image(prompt_text(anchor), sorted(described.items()), settings)
+    return root / ref if ref else None
+
+
+async def _descriptions(session: AsyncSession, brand_id: int, refs: list[str]) -> dict[str, str]:
+    rows = await session.execute(
+        select(StockImage.image_ref, StockImage.description).where(
+            StockImage.brand_id == brand_id,
+            StockImage.image_ref.in_(refs),
+            StockImage.description.is_not(None),
+        )
+    )
+    return {r: d for r, d in rows.tuples() if d}
 
 
 async def backfill_manual(session: AsyncSession, brand: Brand, settings: Settings) -> int:

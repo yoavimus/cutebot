@@ -18,7 +18,7 @@ from pydantic import ValidationError
 
 from app.config import Settings
 from app.learning import LearningContext, render
-from app.schemas import BrandProposal, PostSuggestion
+from app.schemas import BrandProposal, PhotoDescription, PhotoPick, PostSuggestion
 from app.stock import load_image_b64
 
 logger = logging.getLogger(__name__)
@@ -266,3 +266,73 @@ async def distill_brand(brand: str, evidence: str, settings: Settings) -> BrandP
     except (json.JSONDecodeError, ValidationError) as exc:
         logger.error("LLM returned invalid distillation: %.200s", content)
         raise CaptionError(str(exc)) from exc
+
+
+_DESCRIBE_PROMPT = """\
+Describe this photo in one plain English sentence for a photo library: what it shows, the
+main objects, colours and setting. No opinions, no marketing.
+
+Return ONLY a JSON object: {"description": "..."}
+"""
+
+
+async def describe_image(image_path: Path, settings: Settings) -> str:
+    """One vision call → one sentence about the photo (M12.2). Stub without a key."""
+    if not _has_provider_key(settings):
+        return f"[stub] {image_path.name}"
+    mime_type, b64 = load_image_b64(image_path)
+    response = await _complete(
+        [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": _DESCRIBE_PROMPT},
+                    {"type": "image_url", "image_url": {"url": f"data:{mime_type};base64,{b64}"}},
+                ],
+            }
+        ],
+        settings,
+    )
+    content = _strip_fences(response["choices"][0]["message"]["content"])
+    try:
+        data = _unwrap_json_envelope(json.loads(content))
+        return PhotoDescription.model_validate(data).description
+    except (json.JSONDecodeError, ValidationError) as exc:
+        raise CaptionError(str(exc)) from exc
+
+
+_PICK_PROMPT = """\
+A social-media post must be about: {subject}
+
+These are the unused photos in the library, one per line as "id: description":
+{photos}
+
+Return the id of the photo that fits the subject best, or null if none fits honestly.
+Return ONLY a JSON object: {{"image_ref": "<id>"}} or {{"image_ref": null}}
+"""
+
+
+async def pick_image(subject: str, photos: list[tuple[str, str]], settings: Settings) -> str | None:
+    """One text call: which of ``photos`` (ref, description) fits ``subject`` (M12.2).
+
+    Returns a ref from ``photos`` or None; an answer outside the list counts as None.
+    Stub without a key: the first photo, so offline runs still exercise anchored posts.
+    """
+    if not photos:
+        return None
+    if not _has_provider_key(settings):
+        return photos[0][0]
+    listing = "\n".join(f"{ref}: {desc}" for ref, desc in photos)
+    response = await _complete(
+        [
+            {"role": "system", "content": _SYSTEM_PROMPT},
+            {"role": "user", "content": _PICK_PROMPT.format(subject=subject, photos=listing)},
+        ],
+        settings,
+    )
+    content = _strip_fences(response["choices"][0]["message"]["content"])
+    try:
+        ref = PhotoPick.model_validate(_unwrap_json_envelope(json.loads(content))).image_ref
+    except (json.JSONDecodeError, ValidationError) as exc:
+        raise CaptionError(str(exc)) from exc
+    return ref if ref in dict(photos) else None

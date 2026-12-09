@@ -30,6 +30,18 @@ class BrandProposal(BaseModel):
     rationale: str
 
 
+class PhotoDescription(BaseModel):
+    """M12.2: one sentence about a stock photo, stored once and matched against anchors."""
+
+    description: str
+
+
+class PhotoPick(BaseModel):
+    """M12.2: the stock photo that best fits an anchor, or None when none fits."""
+
+    image_ref: str | None = None
+
+
 class PostOut(BaseModel):
     """API representation of a stored post."""
 

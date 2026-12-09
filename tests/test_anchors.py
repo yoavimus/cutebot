@@ -269,3 +269,126 @@ async def test_photo_caption_becomes_idea_tied_to_photo(
     live = await anchors.live(session, 1)
     assert [(a.text, a.image_ref) for a, _ in live] == [("winter collection arrived", "file_1.jpg")]
     assert "💡 Idea saved: winter collection arrived" in n.messages[-1]
+
+
+# ─────────────────────────────── M12.2 photo pick + composition ──────────────
+
+
+def _library(tmp_path: Path, *names: str) -> Settings:
+    for name in names:
+        (tmp_path / name).write_bytes(name.encode())  # distinct bytes → distinct sha256
+    return Settings(stock_images_dir=str(tmp_path), batch_size=4)
+
+
+async def _patch_generate(
+    monkeypatch: pytest.MonkeyPatch, settings: Settings
+) -> list[tuple[str, object]]:
+    from app.pipeline import generate as gen
+
+    seen: list[tuple[str, object]] = []
+
+    async def caption(
+        brand: str, image: Path, s: Settings, ctx: object = None, anchor: object = None
+    ) -> PostSuggestion:
+        seen.append((image.name, anchor))
+        return PostSuggestion(caption_he="ה", caption_en="e", visual_concept="v", rationale="r")
+
+    monkeypatch.setattr(llm, "caption_image", caption)
+    monkeypatch.setattr(gen, "get_settings", lambda: settings)
+    return seen
+
+
+async def test_batch_anchors_at_most_half_oldest_first(
+    session: AsyncSession, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    s = _library(tmp_path, *(f"{c}.jpg" for c in "abcdefgh"))
+    seen = await _patch_generate(monkeypatch, s)
+    ideas = [await _idea(session, f"idea{i}") for i in range(5)]
+    posts = await generate.generate_batch(session, await brands.default(session), n=4)
+    assert len(posts) == 4
+    assert sorted(p.anchor_id for p in posts if p.anchor_id) == [ideas[0].id, ideas[1].id]
+    assert len({name for name, _ in seen}) == 4  # anchored photos never reused in the batch
+
+
+async def test_dated_anchor_due_window_and_order(session: AsyncSession) -> None:
+    today = date(2026, 12, 9)
+    idea = await _idea(session, "old idea")
+    far = await anchors.add(
+        session, 1, AnchorKind.HOLIDAY, "far", event_date=today + timedelta(11)
+    )
+    soon = await anchors.add(
+        session, 1, AnchorKind.HOLIDAY, "soon", event_date=today + timedelta(3), uses_left=2
+    )
+    mid = await anchors.add(session, 1, AnchorKind.HOLIDAY, "mid", event_date=today + timedelta(7))
+    near = await anchors.add(
+        session, 1, AnchorKind.HOLIDAY, "near", event_date=today + timedelta(2)
+    )
+    ids = [a.id for a in await anchors.due(session, 1, today)]
+    assert ids == [soon.id, soon.id, mid.id, idea.id]
+    assert far.id not in ids and near.id not in ids
+
+
+async def test_photo_choice_own_photo_then_model_then_wait(
+    session: AsyncSession, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    s = _library(tmp_path, "own.jpg", "a.jpg", "b.jpg")
+    brand = await brands.default(session)
+    own = await _idea(session, "with photo", image_ref="own.jpg")
+    assert await stock.pick_for_anchor(session, brand, s, own, set()) == tmp_path / "own.jpg"
+    # its own photo is taken → falls back to the model's pick (the conftest stub: first one)
+    assert await stock.pick_for_anchor(session, brand, s, own, {"own.jpg"}) == tmp_path / "a.jpg"
+
+    calls: list[tuple[str, list[tuple[str, str]]]] = []
+    answer: list[str | None] = ["b.jpg"]
+
+    async def pick(subject: str, photos: list[tuple[str, str]], settings: Settings) -> str | None:
+        calls.append((subject, photos))
+        return answer[0]
+
+    monkeypatch.setattr(llm, "pick_image", pick)
+    text_only = await _idea(session, "snow")
+    assert await stock.pick_for_anchor(session, brand, s, text_only, set()) == tmp_path / "b.jpg"
+    subject, photos = calls[-1]
+    assert subject == "snow"
+    assert ("a.jpg", "desc a.jpg") in photos  # described on demand before the pick
+    answer[0] = None
+    assert await stock.pick_for_anchor(session, brand, s, text_only, set()) is None
+
+
+async def test_unfit_idea_waits_and_dm_names_it(
+    session: AsyncSession, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    s = _library(tmp_path, "a.jpg", "b.jpg", "c.jpg", "d.jpg")
+    await _patch_generate(monkeypatch, s)
+
+    async def pick(subject: str, photos: list[tuple[str, str]], settings: Settings) -> None:
+        return None
+
+    monkeypatch.setattr(llm, "pick_image", pick)
+    a = await _idea(session, "winter collection", uses_left=2)
+    waiting: list[str] = []
+    brand = await brands.default(session)
+    posts = await generate.generate_batch(session, brand, n=4, waiting=waiting)
+    assert len(posts) == 4 and all(p.anchor_id is None for p in posts)
+    assert waiting == ["winter collection"]  # asked once, not once per use
+    msg = await stock.low_stock_message(session, brand, s, 4, 4, waiting)
+    assert msg == "No photo fits 'winter collection' — send one with that caption."
+    assert [x.id for x, _ in await anchors.live(session, 1)] == [a.id]  # still waiting
+    assert await stock.low_stock_message(session, brand, s, 4, 4) is None
+
+
+async def test_describe_missing_fills_rows_and_register_describes(
+    session: AsyncSession, tmp_path: Path
+) -> None:
+    from app.models import StockImage
+
+    s = _library(tmp_path, "a.jpg", "b.jpg")
+    brand = await brands.default(session)
+    assert await stock.describe_missing(session, brand, s) == 2
+    assert await stock.describe_missing(session, brand, s) == 0  # nothing left to fill
+    row = await session.get(StockImage, (1, "a.jpg"))
+    assert row is not None and row.description == "desc a.jpg" and row.described_at
+
+    (tmp_path / "new.jpg").write_bytes(b"new")
+    new = await stock.register(session, brand, tmp_path / "new.jpg", "telegram", "f", s)
+    assert new is not None and new.description == "desc new.jpg"

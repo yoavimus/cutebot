@@ -759,10 +759,13 @@ async def _cmd_generate(
         await notifier.send_message(f"Capped at {_GENERATE_MAX} per /generate.")
         n = _GENERATE_MAX
     n = max(n, 1)
-    posts = await generate.generate_batch(session, brand, n=n)
+    waiting: list[str] = []
+    posts = await generate.generate_batch(session, brand, n=n, waiting=waiting)
     await _rev.send_for_review(posts, notifier)
     await notifier.send_message(f"Generated {len(posts)} post(s) — check your review DMs.")
-    if warning := await stock.low_stock_message(session, brand, settings, len(posts), n):
+    if warning := await stock.low_stock_message(
+        session, brand, settings, len(posts), n, waiting
+    ):
         await notifier.send_message(warning)
 
 
@@ -1314,7 +1317,7 @@ async def _handle_upload(
         dest = stock.unique_path(stock_dir, (Path(name).stem or Path(file_path).stem) + ext)
         dest.write_bytes(content)
         try:
-            row = await stock.register(session, brand, dest, "telegram", file_id)
+            row = await stock.register(session, brand, dest, "telegram", file_id, settings)
         except Exception:  # noqa: BLE001 — an unreadable HEIC must not lose the rest of an album
             logger.exception("Could not import %s", dest)
             dest.unlink(missing_ok=True)
