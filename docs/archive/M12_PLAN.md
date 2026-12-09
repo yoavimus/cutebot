@@ -1,8 +1,8 @@
-# M12 — Anchors (approved 2026-12-09)
+# M12 — Anchors (approved 2026-12-09, implemented 2026-12-09 on `m12-anchors`)
 
 > Tickets: **CUT-81** (epic) · **CUT-82** M12.0 expire unreviewed · **CUT-83** M12.1 anchors + `/idea` ·
 > **CUT-84** M12.2 photo descriptions + anchor-steered pick · **CUT-85** M12.3 calendar + queue windows.
-> Branch `m12-anchors`. Kickoff (one Opus conversation): `docs/plans/M12_KICKOFF.md`. Notes below are answered and final.
+> Branch `m12-anchors`. Kickoff (one Opus conversation): `docs/archive/M12_KICKOFF.md`. Notes below are answered and final.
 > Source: `docs/issues/next_steps_13_10_2026.md` item 6 and the ROADMAP M12 row.
 
 ## Goal

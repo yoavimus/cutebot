@@ -18,7 +18,7 @@ READ FIRST, in this order:
 1. CLAUDE.md and docs/DEV_GUIDELINES.md. These are the project rules: the approval gate is
    load-bearing, LLM output is structured, DB changes need a migration, and lint, types and
    tests must pass before you move on.
-2. docs/plans/M12_PLAN.md. This is the approved plan, including the answered **feedback** notes
+2. docs/archive/M12_PLAN.md. This is the approved plan, including the answered **feedback** notes
    at the bottom, which are final and not open for debate. Read all of it.
 3. Linear (MCP, team "CuteBot"): the epic CUT-81 and the tickets CUT-82, CUT-83, CUT-84 and
    CUT-85. The tickets carry the exact contract.
