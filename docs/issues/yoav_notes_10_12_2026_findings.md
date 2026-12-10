@@ -20,6 +20,9 @@ token) and the server maps the user to the brand the same way the chat does toda
 faster in chat than in any app. The mini app replaces the *console*: everything that today is a
 command, a long list, or a chain of buttons.
 
+**feedback** - you think this is the best option? is it better thanjust making a quick web dashboard? (im really asking not trying to lead you)
+**→ (On "The mini app replaces the console".) A mini app *is* a web dashboard: the same HTML and the same `/api`. The only differences are where it opens and how you log in. Inside Telegram, login is free (`initData`) and the app opens from the chat you're already in. A plain web dashboard needs its own login and a URL you have to go to. Where a web dashboard wins is the desktop: a big screen for the photo grid and the brand editor. So I'd build one app and open it both ways: as a mini app on the phone, and at a normal URL on the desktop through the Telegram Login Widget (no passwords; about half a day). I added that to Build as phase (d). Building only a web dashboard would lose the in-chat launch and add a login for no gain.**
+
 ### Functionality needed (from today's 16 commands + what's missing)
 
 | Area | Today | In the app |
@@ -53,23 +56,28 @@ light and dark with no design work. Hebrew-first: `dir="rtl"` throughout.
 - **Frontend:** one static page, no build step (Alpine.js or plain JS from a CDN-free vendored
   file), served from `app/static/`. A React/Vite app is not needed for 4 tabs of lists and forms.
 - **Phasing:** (a) Today + Calendar read/act — 3 d; (b) Library — 2 d; (c) Brand + settings — 2 d.
+  (d) the same app on the desktop at a normal URL, login through the Telegram Login Widget — ½ d.
   (a) alone already retires most of the console. M13 onboarding then adds screens to the same app.
 
-**Decision needed:** fold into M13 (recommended: the onboarding wizard is the hardest UX in the
-roadmap and a form beats a chat for it) or run as its own milestone before M13.
+**Decided:** folded into M13 (the onboarding wizard is the hardest UX in the roadmap, and a form
+beats a chat for it).
+**feedback** - yes fold into m13
+**→ (On "fold into M13 or its own milestone".) Done. The M13 row in `docs/ROADMAP.md` now says "Mini app" and has been re-sized to about 2–3 weeks. Sequencing: phase (a) comes first in M13, then the onboarding screens, then (b)–(d).**
 
 ---
 
 ## 2. Single-image carousel ("text slides" on the same photo)
 
 **What the owner sees:** a post with 3–6 swipeable slides, all the same photo, each carrying
-1–2 lines of the text on the image; the Instagram caption below is short (hook + disclaimer).
+1–2 lines of Hebrew on the image; the Instagram caption below is short: a Hebrew hook line, an
+English hook line, the disclaimer — never the full text.
+
 
 ### How it works
 
 1. **Generation** — the caption call returns one more structured field, `slides: list[str]`
-   (3–6 items, each ≤ ~70 chars, Hebrew; English stays in the caption). Same single vision call,
-   no extra cost worth counting.
+   (3–6 items, each ≤ ~70 chars, Hebrew only), and for carousel posts `caption_he` / `caption_en`
+   shrink to one hook line each. Same single vision call, no extra cost worth counting.
 2. **Rendering** — Pillow draws each line on the photo: a dark gradient band at the bottom,
    bundled Hebrew font (Heebo or Noto Sans Hebrew, OFL licence), `python-bidi` for right-to-left
    order, a small `n/N` marker. Rendered at serve time like `prepare_ig_image` already does
@@ -88,29 +96,19 @@ roadmap and a form beats a chat for it) or run as its own milestone before M13.
 **Size:** ~2 d. The renderer is the only real risk (Hebrew line breaking and font size on
 busy photos) — a half-day spike first: render 10 real posts, judge them in Telegram.
 
-**Decisions needed:** slide text Hebrew-only (recommended) or bilingual; does the disclaimer also
-go on the last slide or only in the caption (caption is required already; recommended: caption only).
+**Decided:** slides Hebrew only; disclaimer only in the caption; the caption is a hook, not the text.
+**feedback** - hebrew only,disclaimer in the caption, the caption will not have full text
+**→ (On "slide text Hebrew-only or bilingual; disclaimer where".) Adopted, and the "What the owner sees" and Generation sections are updated. One call I made myself: the caption keeps a one-line English hook, because bilingual captions are a locked decision in the ROADMAP. Say if carousel captions should be Hebrew only too.**
 
 ---
 
 ## 3. Run Claude on your subscription from a server
 
-### Read this first — terms
+**Accepted (2026-12-10):** own brand only, back to the API key before M13 brings in outside
+brands, and the calls share the weekly allowance you code with.
 
-Anthropic allows the subscription (Pro/Max) to be used through **Claude Code itself**, including
-headless `claude -p` on your own machine or server. Using the subscription's login token inside
-**another product** (Agent SDK apps, proxies that turn it into an API) is against the consumer
-terms, and products serving other people are expected to use API keys.
-
-So: **fine for your own brand and your own tooling; not for beta brands.** Before M13 brings in a
-paying or outside brand, CuteBot's runtime goes back to the API key. The switch is the one
-env var it is today (`DEFAULT_LLM_MODEL`), so nothing is lost. Verify the current wording of the
-terms before relying on this — it has been tightened before.
-
-Second limit: CuteBot's calls then come out of the **same weekly allowance** you develop with.
-A busy day of `/generate` + nightly `describe-stock` could eat into your coding time. The
-`/status` cost line shows what the API costs per month today; compare it to the plan price
-before deciding it's worth it.
+**feedback** - ok, fine by me. no need to display these again
+**→ (On the terms and weekly-allowance section.) Collapsed to the one line above and saved as a decision, so I won't raise it again. The only time it comes back is as a single checklist item in the M13 plan: switch `DEFAULT_LLM_MODEL` back to the API key.**
 
 ### The setup (general purpose, not CuteBot-specific)
 
@@ -122,6 +120,15 @@ Hetzner VPS (smallest shared-CPU box is enough; Claude runs remotely, the box on
 └── claude-runner — ~60-line HTTP service: POST /run {prompt, files?, model?, json?}
     → runs `claude -p --output-format json` in a scratch dir → returns the result
 ```
+
+**feedback** - why did you pick hetzner? are there no good alternatives to try?
+**→ (On "Hetzner VPS (smallest shared-CPU box)".) I picked it because your friend runs this exact setup there and it's the cheapest reputable always-on Linux box, roughly €4–5 a month for the smallest one. The box only waits on Claude, so the cheapest box is enough. The alternatives:**
+- **DigitalOcean, Vultr or Linode: the same kind of box, about $6 a month or more, with nicer dashboards. No real advantage.**
+- **Oracle Cloud's free tier: free and fairly powerful, but sign-up and free capacity are known to be unreliable and idle boxes can be reclaimed. Fine for an experiment, not for something CuteBot depends on.**
+- **A Railway service inside the CuteBot project: no new provider, and CuteBot reaches it over Railway's private network, so no Tailscale. But it's a container, not a machine: the files are wiped on redeploy unless you add a volume, and an interactive terminal through `railway ssh` is clunky. That fails your "general purpose" requirement.**
+- **Your own PC or WSL: free, but only up while the laptop is on, so the nightly jobs would fail.**
+
+**My pick stays Hetzner for a general-purpose box. If this were only for CuteBot, the Railway service would win.**
 
 - **Interactive use** (your "remote Claude terminal"): ssh in, `tmux attach`, `claude`. Or
   `/remote-control` inside it to drive it from the phone app. Projects you clone there work like
@@ -144,5 +151,6 @@ back to the API key automatically (the runner returns 503 → `_complete` retrie
 
 **Size:** server ~half a day (mostly Tailscale + token), runner + `llm.py` branch ~half a day.
 
-**Decisions needed:** go ahead knowing it's own-brand-only (and back to API at M13)? Use your
-friend's box or a fresh one (recommended: fresh — a shared box shares your token).
+**Decided:** go ahead, own brand only; a fresh box of your own.
+**feedback** - fresh box of course! and its ok to move forward
+**→ (On "go ahead? friend's box or fresh?".) Approved. The next step is a short plan and a ticket. Your part comes first and takes about 20 minutes: (1) create a Hetzner account and the smallest Ubuntu server; (2) create a Tailscale account and install it on the laptop; (3) send me the server's IP. I'll write the setup commands for the box, the `claude-runner` and the `llm.py` branch. The only interactive step on the box is the login (`claude setup-token`), and you'll do that over ssh.**

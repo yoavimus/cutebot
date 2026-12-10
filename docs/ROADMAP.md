@@ -45,7 +45,7 @@ the index. Details of what each one changed live in those plans and in git.
 
 | # | Milestone | What ships | Size |
 |---|-----------|------------|------|
-| M13 | **Beta onboarding** | `/start` wizard for an unknown chat (name → brand voice from pasted text or 5 questions → photos → connect Instagram → schedule → starts in learning mode); per-brand IG token + refresh job. **Start the Meta review for messaging here** (weeks of lead time) | 1–2 wk |
+| M13 | **Mini app + beta onboarding** | Telegram Mini App replaces the console (Today · Calendar · Library · Brand tabs, same app at a desktop URL via Login Widget — `docs/issues/yoav_notes_10_12_2026_findings.md` §1); its first-run screens are the onboarding wizard for an unknown chat (name → brand voice from pasted text or 5 questions → photos → connect Instagram → schedule → starts in learning mode); per-brand IG token + refresh job. **Start the Meta review for messaging here** (weeks of lead time). Switch `DEFAULT_LLM_MODEL` back to the API key before an outside brand joins | 2–3 wk |
 | M14 | **Instagram DM assistant** | three tiers from a `## DM guidelines` brand section: auto-answer only with a cited guideline line, draft-to-Telegram (✅ Send / ✏️ Fix / ❌, 24h-window countdown on the card), escalate to the owner with the thread; `Post` generalises to a reviewable item; replies feed learning like posts | 2 wk |
 | M15 | **Analytics loop** | nightly IG insights into `post_metrics`, top performers in the learning context, weekly digest DM — once there is published data | 3 d |
 | M16 | **Limits & billing** | per-brand usage caps (cost is already stored per post/batch since M10), manual invoicing; payment provider only when a brand asks to pay | 3–4 d |
