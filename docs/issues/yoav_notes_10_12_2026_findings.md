@@ -115,7 +115,7 @@ brands, and the calls share the weekly allowance you code with.
 ```
 Hetzner VPS (smallest shared-CPU box is enough; Claude runs remotely, the box only waits)
 ├── Claude Code installed, logged in once with `claude setup-token` (long-lived token)
-├── Tailscale — the box is reachable only from your devices and Railway, no public port
+├── Tailscale — ssh only from your devices; the runner is public HTTPS via Tailscale Funnel + bearer token (Railway can't join a tailnet)
 ├── tmux + ssh / Claude Code Remote Control — an interactive Claude terminal from laptop or phone
 └── claude-runner — ~60-line HTTP service: POST /run {prompt, files?, model?, json?}
     → runs `claude -p --output-format json` in a scratch dir → returns the result
@@ -134,7 +134,7 @@ Hetzner VPS (smallest shared-CPU box is enough; Claude runs remotely, the box on
   `/remote-control` inside it to drive it from the phone app. Projects you clone there work like
   on your laptop.
 - **Programmatic use** (CuteBot and anything later): any project calls `claude-runner` with a
-  bearer token over Tailscale. One service, many callers — that's the generalisation.
+  bearer token (Funnel URL). One service, many callers — that's the generalisation.
 - **Images:** the runner writes uploaded files into the scratch dir; Claude Code reads images
   from disk, so the vision captioning works the same.
 
