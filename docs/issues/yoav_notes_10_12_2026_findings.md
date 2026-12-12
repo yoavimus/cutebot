@@ -20,7 +20,7 @@ token) and the server maps the user to the brand the same way the chat does toda
 faster in chat than in any app. The mini app replaces the *console*: everything that today is a
 command, a long list, or a chain of buttons.
 
-**feedback** - you think this is the best option? is it better thanjust making a quick web dashboard? (im really asking not trying to lead you)
+**feedback** - you think this is the best option? is it better thanjust making a quick web dashboard?
 **→ (On "The mini app replaces the console".) A mini app *is* a web dashboard: the same HTML and the same `/api`. The only differences are where it opens and how you log in. Inside Telegram, login is free (`initData`) and the app opens from the chat you're already in. A plain web dashboard needs its own login and a URL you have to go to. Where a web dashboard wins is the desktop: a big screen for the photo grid and the brand editor. So I'd build one app and open it both ways: as a mini app on the phone, and at a normal URL on the desktop through the Telegram Login Widget (no passwords; about half a day). I added that to Build as phase (d). Building only a web dashboard would lose the in-chat launch and add a login for no gain.**
 
 ### Functionality needed (from today's 16 commands + what's missing)
