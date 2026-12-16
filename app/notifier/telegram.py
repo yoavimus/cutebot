@@ -58,6 +58,7 @@ from app.models import (
 from app.pipeline import queue, review
 from app.pipeline.review import apply_edit, handle_decision
 from app.render import image_path, render_full_caption, slide_jpeg
+from app.schemas import BAN_REASON, REJECT_REASONS
 
 logger = logging.getLogger(__name__)
 
@@ -65,15 +66,9 @@ _API = "https://api.telegram.org/bot{token}/{method}"
 # Telegram photo captions are capped at 1024 chars; longer captions go in a follow-up text.
 _PHOTO_CAPTION_LIMIT = 1024
 
-# Reject-reason chips shown after the first ❌ tap.
-_REJECT_REASONS: dict[str, str] = {
-    "voice": "🗣 Voice",
-    "hebrew": "🇮🇱 Hebrew",
-    "image": "🖼 Image",
-    "boring": "😴 Boring",
-}
-# Rejecting with this reason also bans the image from future suggestions.
-_BAN_REASON = "ban_image"
+# Reject-reason chips shown after the first ❌ tap; shared with the mini app (app/schemas.py).
+_REJECT_REASONS = REJECT_REASONS
+_BAN_REASON = BAN_REASON
 
 # The ✏️ Fix prompt. Stateless: the post id and the card's message id travel in the text, and
 # process_message recognises the owner's reply by this marker + _EDIT_REF.
@@ -1077,13 +1072,7 @@ async def _schedule_callback(
 async def _cmd_queue(
     session: AsyncSession, notifier: TelegramNotifier, brand: Brand, args: str, settings: Settings
 ) -> None:
-    posts = (
-        await session.scalars(
-            select(Post)
-            .where(Post.brand_id == brand.id, Post.status == PostStatus.APPROVED)
-            .order_by(Post.queue_position.asc())
-        )
-    ).all()
+    posts = await queue.approved(session, brand.id)
     if not posts:
         await notifier.send_message("Queue is empty.")
         return
@@ -1773,9 +1762,7 @@ async def process_callback(
             toast = "🤏 Almost" if almost else "❌ Rejected"
             toast += f" ({reason_str})" if reason else ""
         if reason == _BAN_REASON and post.status == PostStatus.REJECTED:
-            await stock.ban_image(session, brand.id, post.image_ref)
-            await session.commit()
-            await drive.write_back(session, brand.id, post.image_ref, drive.BANNED)
+            await review.ban_post_image(session, post)
             toast = "❌ Rejected · 🚫 image banned"
 
         changed = pre_status != post.status
@@ -1976,6 +1963,25 @@ async def _set_webhook() -> None:
             json={"url": url, "secret_token": settings.telegram_webhook_secret},
         )
     logger.info("setWebhook -> %s", resp.json())
+
+
+async def set_menu_button(settings: Settings) -> None:
+    """Point the bot's default menu button at the mini app (M13). Never blocks startup."""
+    button = {
+        "type": "web_app",
+        "text": "CuteBot",
+        "web_app": {"url": f"{settings.public_base_url.rstrip('/')}/app"},
+    }
+    try:
+        async with httpx.AsyncClient(timeout=15) as client:
+            resp = await client.post(
+                _API.format(token=settings.telegram_bot_token, method="setChatMenuButton"),
+                json={"menu_button": button},
+            )
+        if not resp.json().get("ok"):
+            logger.warning("setChatMenuButton rejected: %s", resp.json().get("description"))
+    except Exception as exc:  # noqa: BLE001 — a menu glitch must never block startup
+        logger.warning("setChatMenuButton failed: %s", exc)
 
 
 async def _delete_webhook() -> None:

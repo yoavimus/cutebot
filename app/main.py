@@ -6,19 +6,27 @@ import io
 import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Any
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
-from fastapi.responses import Response
+from fastapi.responses import FileResponse, Response
+from fastapi.staticfiles import StaticFiles
 from PIL import Image
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app import brands, render
+from app import api, brands, render
 from app.config import Settings, get_settings
 from app.db import SessionLocal, get_session, init_db
 from app.models import Post, PostStatus
-from app.notifier.telegram import TelegramNotifier, _set_webhook, process_callback, process_message
+from app.notifier.telegram import (
+    TelegramNotifier,
+    _set_webhook,
+    process_callback,
+    process_message,
+    set_menu_button,
+)
 from app.pipeline import generate, publish, queue, review
 from app.scheduler import build_scheduler, load_schedule
 
@@ -72,6 +80,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         await _set_webhook()
         for brand in tenants:
             await notifier.for_brand(brand).set_my_commands()
+    if not settings.is_dev and settings.public_base_url and settings.telegram_bot_token:
+        await set_menu_button(settings)  # the chat's menu button opens the mini app
     live = settings.publishing_live
     # warning-level so the publish mode is always visible in prod logs (root logger is
     # at WARNING there — app INFO is filtered). ponytail: elevate this one banner rather
@@ -90,6 +100,16 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
 
 app = FastAPI(title="CuteBot", version="0.1.0", lifespan=lifespan)
+app.include_router(api.router)
+
+_STATIC = Path(__file__).parent / "static"
+app.mount("/app/static", StaticFiles(directory=_STATIC), name="static")
+
+
+@app.get("/app")
+async def mini_app() -> FileResponse:
+    """The mini app (M13): one static page; data comes from ``/api``."""
+    return FileResponse(_STATIC / "index.html", headers={"Cache-Control": "no-cache"})
 
 
 @app.get("/health")

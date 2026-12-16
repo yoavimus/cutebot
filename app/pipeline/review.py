@@ -13,7 +13,7 @@ from datetime import UTC, datetime, timedelta
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app import anchors, brands, learning, llm, prefs
+from app import anchors, brands, drive, learning, llm, prefs, stock
 from app.config import Settings
 from app.models import SINGLE, TEXT_CAROUSEL, Brand, Decision, Feedback, Post, PostStatus
 from app.notifier.base import Notifier
@@ -246,3 +246,11 @@ async def set_format(
     await session.commit()
     await session.refresh(post)
     return post
+
+
+async def ban_post_image(session: AsyncSession, post: Post) -> None:
+    """🚫 Ban image on a reject: the photo never comes back, and its Drive file moves to
+    ``banned/``. Commits."""
+    await stock.ban_image(session, post.brand_id, post.image_ref)
+    await session.commit()
+    await drive.write_back(session, post.brand_id, post.image_ref, drive.BANNED)

@@ -42,6 +42,16 @@ class PhotoPick(BaseModel):
     image_ref: str | None = None
 
 
+# Reject / Almost reason chips — the chat card and the mini app offer the same ones.
+REJECT_REASONS: dict[str, str] = {
+    "voice": "🗣 Voice",
+    "hebrew": "🇮🇱 Hebrew",
+    "image": "🖼 Image",
+    "boring": "😴 Boring",
+}
+# Rejecting with this reason also bans the image from future suggestions (never on Almost).
+BAN_REASON = "ban_image"
+
 SLIDE_MAX = 70
 
 
