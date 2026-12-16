@@ -21,7 +21,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import pillow_heif
-from PIL import Image
+from PIL import Image, ImageOps
 from sqlalchemy import and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -405,14 +405,40 @@ class PageItem:
     banned: bool
 
 
+FILTERS = ("unused", "used", "banned", "drive")
+
+
 async def page_items(
-    session: AsyncSession, brand: Brand, settings: Settings, page: int
+    session: AsyncSession,
+    brand: Brand,
+    settings: Settings,
+    page: int,
+    only: str | None = None,
+    size: int = PAGE_SIZE,
 ) -> tuple[list[PageItem], int, int]:
-    """``(items, page, pages)`` — ``page`` is clamped into range; empty library = ([], 0, 0)."""
+    """``(items, page, pages)`` — ``page`` is clamped into range; empty library = ([], 0, 0).
+    ``only`` (one of ``FILTERS``, the mini app's chips) narrows the refs before paging."""
     refs = brand_refs(settings, brand)
-    pages = -(-len(refs) // PAGE_SIZE)
+    if only == "drive":
+        drive_refs = set(
+            await session.scalars(
+                select(StockImage.image_ref).where(
+                    StockImage.brand_id == brand.id, StockImage.source == "drive"
+                )
+            )
+        )
+        refs = [r for r in refs if r in drive_refs]
+    elif only is not None:
+        _, committed, banned = await _pools(session, brand, settings)
+        keep = {
+            "unused": lambda r: r not in committed and r not in banned,
+            "used": lambda r: r in committed,
+            "banned": lambda r: r in banned,
+        }[only]
+        refs = [r for r in refs if keep(r)]
+    pages = -(-len(refs) // size)
     page = max(0, min(page, pages - 1))
-    window = refs[page * PAGE_SIZE : (page + 1) * PAGE_SIZE]
+    window = refs[page * size : (page + 1) * size]
     if not window:
         return [], 0, 0
     when = func.coalesce(Post.published_at, Post.decided_at, Post.created_at)
@@ -445,7 +471,8 @@ async def page_items(
 
 def thumbnail(path: Path, edge: int = 320) -> bytes:
     with Image.open(path) as img:
-        img = img.convert("RGB")
+        img.draft("RGB", (edge, edge))  # JPEG: decode at 1/2–1/8 scale, ~10× faster
+        img = (ImageOps.exif_transpose(img) or img).convert("RGB")  # phone photos lie sideways
         img.thumbnail((edge, edge))
         buf = io.BytesIO()
         img.save(buf, format="JPEG", quality=80)

@@ -63,3 +63,11 @@ async def ensure_default(session: AsyncSession, settings: Settings) -> Brand:
 def text(brand: Brand) -> str:
     """The brand guidelines the model sees — the single read of the brand text."""
     return brand.brand_text or _DEFAULT_BRAND
+
+
+async def set_text(session: AsyncSession, brand: Brand, new: str) -> None:
+    """Replace the brand text, keeping the old one in ``brand_text_prev`` (one level of undo).
+    ``/distill`` ✅, the mini app's editor and ``brand_sync.py push`` all write through here."""
+    brand.brand_text_prev = brand.brand_text
+    brand.brand_text = new
+    await session.commit()

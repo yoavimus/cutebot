@@ -18,7 +18,7 @@ select = ["E", "F", "I", "UP", "B", "ASYNC"]
 
 [tool.ruff.lint.flake8-bugbear]
 # FastAPI dependency-injection idiom: these calls in argument defaults are intended.
-extend-immutable-calls = ["fastapi.Depends", "fastapi.Header"]
+extend-immutable-calls = ["fastapi.Depends", "fastapi.Header", "fastapi.File"]
 
 [tool.mypy]
 python_version = "3.12"

@@ -15,7 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.models import Anchor, AnchorKind, Post, PostStatus
 
 # Same rule as stock._pools: committed posts plus a pending 🔁 retry hold their anchor.
-_COMMITTED = (PostStatus.APPROVED, PostStatus.KEPT, PostStatus.PUBLISHING, PostStatus.PUBLISHED)
+COMMITTED = (PostStatus.APPROVED, PostStatus.KEPT, PostStatus.PUBLISHING, PostStatus.PUBLISHED)
 DUE_FROM, DUE_TO = 3, 10  # a dated anchor is due this many days before its date
 
 
@@ -45,7 +45,7 @@ async def add(
 async def spent(session: AsyncSession, brand_id: int) -> dict[int, int]:
     """anchor id → how many of its posts hold it (committed, or a pending retry)."""
     held = or_(
-        Post.status.in_(_COMMITTED),
+        Post.status.in_(COMMITTED),
         and_(Post.status == PostStatus.SUGGESTED, Post.retry_of.is_not(None)),
     )
     rows = await session.execute(

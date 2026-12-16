@@ -105,6 +105,55 @@ def reschedule_generation(scheduler: CuteScheduler, cron: str, tz: str) -> None:
     scheduler.reschedule_job("generation", trigger=CronTrigger.from_crontab(cron, timezone=tz))
 
 
+# ─── owner edits (chat /schedule · /mode and the mini app's settings form share these) ───
+
+
+async def set_slots(
+    session: AsyncSession,
+    scheduler: CuteScheduler | None,
+    brand_id: int,
+    slots: list[tuple[int, int]],
+    settings: Settings,
+) -> None:
+    await prefs.set(session, brand_id, prefs.POSTING_SLOTS, prefs.format_slots(slots))
+    if scheduler is not None:
+        paused = await prefs.mode(session, brand_id) == prefs.LEARNING
+        apply_slots(scheduler, slots, settings.schedule_tz, paused=paused)
+
+
+async def set_generation(
+    session: AsyncSession,
+    scheduler: CuteScheduler | None,
+    brand_id: int,
+    cron: str,
+    settings: Settings,
+) -> None:
+    await prefs.set(session, brand_id, prefs.GENERATION_CRON, cron)
+    if scheduler is not None:
+        reschedule_generation(scheduler, cron, settings.schedule_tz)
+
+
+async def reset_schedule(
+    session: AsyncSession, scheduler: CuteScheduler | None, brand_id: int, settings: Settings
+) -> None:
+    """Back to the env slots and generation time."""
+    await prefs.delete(session, brand_id, prefs.POSTING_SLOTS)
+    await prefs.delete(session, brand_id, prefs.GENERATION_CRON)
+    if scheduler is not None:
+        paused = await prefs.mode(session, brand_id) == prefs.LEARNING
+        apply_slots(scheduler, settings.posting_slots_list, settings.schedule_tz, paused=paused)
+        reschedule_generation(scheduler, settings.generation_cron, settings.schedule_tz)
+
+
+async def set_mode(
+    session: AsyncSession, scheduler: CuteScheduler | None, brand_id: int, mode: str
+) -> None:
+    """learning pauses the posting slots, live resumes them."""
+    await prefs.set(session, brand_id, prefs.MODE, mode)
+    if scheduler is not None:
+        apply_mode(scheduler, mode)
+
+
 def next_runs(scheduler: CuteScheduler) -> dict[str, datetime | None]:
     """job id → next fire time (None = paused)."""
     return {job.id: getattr(job, "next_run_time", None) for job in scheduler.get_jobs()}

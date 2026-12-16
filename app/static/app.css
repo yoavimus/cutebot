@@ -54,6 +54,24 @@ textarea { min-height: 140px; }
 .li button { padding: 6px 9px; }
 .banner { background: #fff4ce; color: #6b5200; border-radius: 12px; padding: 10px 12px; margin-bottom: 12px; }
 .day { font-weight: 700; margin: 14px 4px 6px; color: var(--hint); font-size: 13px; }
+.grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px; margin: 8px 0; }
+.cell { aspect-ratio: 1; background: var(--bg); border-radius: 6px; overflow: hidden; cursor: pointer; position: relative; }
+.cell img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.cell.banned img { opacity: .35; }
+.cell.banned::after { content: "🚫"; position: absolute; top: 4px; inset-inline-start: 4px; }
+.cell.picked { outline: 3px solid var(--btn); outline-offset: -3px; }
+.cell.picked::before { content: "✓"; position: absolute; top: 4px; inset-inline-end: 6px; color: #fff;
+  background: var(--btn); border-radius: 50%; width: 22px; height: 22px; text-align: center; z-index: 1; }
+.row.chips input[type=url], .row.chips input[type=text] { flex: 1 1 200px; width: auto; }
+.row.chips input[type=date] { width: auto; }
+.modal { position: fixed; inset: 0; background: rgba(0,0,0,.55); z-index: 20; display: flex; align-items: flex-end; justify-content: center; }
+.sheet { background: var(--bg); width: 100%; max-width: 640px; max-height: 92vh; overflow: auto;
+  border-radius: 16px 16px 0 0; padding: 12px 14px 20px; }
+.sheet img.big { width: 100%; max-height: 60vh; object-fit: contain; border-radius: 10px; background: var(--bg2); }
+.sheet > button:last-child { width: 100%; margin-top: 10px; }
 @media (min-width: 900px) {
   main.wide { max-width: 1100px; }
+  main.wide .grid { grid-template-columns: repeat(6, 1fr); }
+  .modal { align-items: center; }
+  .sheet { border-radius: 16px; }
 }

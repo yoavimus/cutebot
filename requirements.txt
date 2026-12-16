@@ -1,6 +1,7 @@
 # Web framework / pipeline host
 fastapi==0.115.6
 uvicorn[standard]==0.32.1
+python-multipart==0.0.20  # FastAPI form/file parsing: the mini app's photo upload (M13)
 
 # Database (async)
 sqlalchemy[asyncio]==2.0.36

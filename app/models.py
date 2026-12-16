@@ -226,7 +226,7 @@ class StockImage(Base):
 
     brand_id: Mapped[int] = mapped_column(ForeignKey("brands.id"), primary_key=True)
     image_ref: Mapped[str] = mapped_column(Text, primary_key=True)
-    source: Mapped[str] = mapped_column(String(16))  # telegram | drive | manual
+    source: Mapped[str] = mapped_column(String(16))  # telegram | app | drive | manual
     source_id: Mapped[str | None] = mapped_column(String(256), default=None)
     sha256: Mapped[str] = mapped_column(String(64))
     imported_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)

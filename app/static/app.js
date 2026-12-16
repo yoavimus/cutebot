@@ -21,6 +21,9 @@ function h(tag, attrs, ...kids) {
   return el;
 }
 
+// replaceChildren would print a null as "null": drop the empty slots first.
+const show = (...kids) => view.replaceChildren(...kids.flat().filter((k) => k != null && k !== false));
+
 function toast(text) {
   const t = $("#toast");
   t.textContent = text;
@@ -170,7 +173,7 @@ async function renderToday() {
   out.push(h("h2", {}, `ממתינים לאישור (${t.suggested.length})`));
   if (!t.suggested.length) out.push(h("div", { class: "empty" }, "אין הצעות פתוחות 🎉"));
   out.push(...t.suggested.map(postCard));
-  view.replaceChildren(...out);
+  show(...out);
   const b = $("#badge");
   b.textContent = t.suggested.length;
   b.hidden = !t.suggested.length;
@@ -233,7 +236,138 @@ async function renderCalendar() {
           await api(`/api/posts/${p.id}/requeue`, { method: "POST" }); toast("↩︎ חזר לתור"); go("calendar");
         }) }, "↩︎")))));
   }
-  view.replaceChildren(...out);
+  show(...out);
+}
+
+// ─────────────────────────────── Library ───────────────────────────────
+
+const FILTERS = [["", "הכל"], ["unused", "לא בשימוש"], ["used", "בשימוש"], ["banned", "חסומות"], ["drive", "מדרייב"]];
+const lib = { filter: "", page: 0, selecting: false, picked: new Set() };
+
+function modal(...kids) {
+  const back = h("div", { class: "modal", onclick: (e) => { if (e.target === back) back.remove(); } },
+    h("div", { class: "sheet" }, ...kids, h("button", { onclick: () => back.remove() }, "סגור")));
+  document.body.append(back);
+  return back;
+}
+
+async function stockAction(action, hashes) {
+  const r = await api("/api/stock/action", { method: "POST", body: { action, hashes } });
+  const bad = Object.values(r.results).filter((v) => v !== "ok");
+  toast(bad.length ? `⚠️ ${bad.length} לא בוצעו (${bad.join(", ")})` : "✅ בוצע");
+}
+
+function photoSheet(it) {
+  const when = it.last_used ? new Date(it.last_used).toLocaleDateString("he-IL") : null;
+  const sheet = modal(
+    h("img", { class: "big", src: it.image_url, alt: "" }),
+    h("div", { class: "hint", dir: "ltr" }, it.name, " · ", it.source),
+    it.description ? h("p", { dir: "ltr" }, it.description) : null,
+    h("p", {}, it.used ? `שימשה ${it.used} פעמים${when ? `, לאחרונה ${when}` : ""}` : "עוד לא שימשה"),
+    h("div", { class: "row chips" },
+      it.banned
+        ? h("button", { onclick: (e) => act(e.target, async () => { await stockAction("unban", [it.hash]); sheet.remove(); go("library"); }) }, "♻️ שחרר חסימה")
+        : h("button", { onclick: (e) => act(e.target, async () => { await stockAction("ban", [it.hash]); sheet.remove(); go("library"); }) }, "🚫 חסום"),
+      h("button", { class: "danger", onclick: (e) => act(e.target, async () => {
+        if (!(await confirmBox("להעביר לפח?"))) return;
+        await stockAction("delete", [it.hash]); sheet.remove(); go("library");
+      }) }, "🗑 מחק")));
+}
+
+async function renderLibrary() {
+  const q = new URLSearchParams({ page: lib.page });
+  if (lib.filter) q.set("filter", lib.filter);
+  const [st, dr, an] = await Promise.all([api("/api/stock?" + q), api("/api/drive"), api("/api/anchors")]);
+  const c = st.counts;
+
+  // Photos
+  const chips = h("div", { class: "row chips" }, FILTERS.map(([key, label]) =>
+    h("button", { class: lib.filter === key ? "primary" : "", onclick: () => { lib.filter = key; lib.page = 0; lib.picked.clear(); go("library"); } }, label)));
+  const grid = h("div", { class: "grid" }, st.items.map((it) => {
+    const cell = h("div", { class: "cell" + (it.banned ? " banned" : "") + (lib.picked.has(it.hash) ? " picked" : "") },
+      authImg(it.thumb_url, { alt: it.name }));
+    cell.onclick = () => {
+      if (!lib.selecting) return photoSheet(it);
+      lib.picked.has(it.hash) ? lib.picked.delete(it.hash) : lib.picked.add(it.hash);
+      cell.classList.toggle("picked");
+      bar.querySelector(".n").textContent = lib.picked.size;
+    };
+    return cell;
+  }));
+  const bar = h("div", { class: "row chips" },
+    h("button", { onclick: () => { lib.selecting = !lib.selecting; lib.picked.clear(); go("library"); } }, lib.selecting ? "ביטול בחירה" : "☑️ בחירה"),
+    lib.selecting ? [
+      h("span", { class: "hint" }, "נבחרו ", h("b", { class: "n" }, lib.picked.size)),
+      h("button", { onclick: (e) => act(e.target, async () => { await stockAction("ban", [...lib.picked]); lib.picked.clear(); go("library"); }) }, "🚫 חסום"),
+      h("button", { class: "danger", onclick: (e) => act(e.target, async () => {
+        if (!lib.picked.size || !(await confirmBox(`להעביר ${lib.picked.size} תמונות לפח?`))) return;
+        await stockAction("delete", [...lib.picked]); lib.picked.clear(); go("library");
+      }) }, "🗑 מחק"),
+    ] : null);
+  const file = h("input", { type: "file", accept: "image/*,.heic,.heif", multiple: true, hidden: true });
+  file.onchange = () => act(upBtn, async () => {
+    if (!file.files.length) return;
+    const fd = new FormData();
+    for (const f of file.files) fd.append("files", f, f.name);
+    upBtn.textContent = "⏳ מעלה…";
+    const r = await api("/api/stock/upload", { method: "POST", body: fd });
+    toast(r.summary);
+    go("library");
+  });
+  const upBtn = h("button", { class: "primary", onclick: () => file.click() }, "⬆️ העלאת תמונות");
+  const nav = st.pages > 1 ? h("div", { class: "row chips" },
+    st.page > 0 ? h("button", { onclick: () => { lib.page = st.page - 1; go("library"); } }, "› הקודם") : null,
+    h("span", { class: "hint" }, `עמוד ${st.page + 1}/${st.pages}`),
+    st.page < st.pages - 1 ? h("button", { onclick: () => { lib.page = st.page + 1; go("library"); } }, "הבא ‹") : null) : null;
+
+  // Drive
+  const driveBox = h("div", { class: "card" }, h("div", { class: "body" },
+    !dr.enabled ? h("div", { class: "hint" }, "Google Drive לא מוגדר בשרת.") : [
+      dr.folder_id
+        ? h("div", {}, "📁 תיקייה מקושרת · סנכרון אחרון: ", dr.synced_at ? new Date(dr.synced_at).toLocaleString("he-IL") : "עוד לא")
+        : h("div", { class: "hint" }, "שתפו תיקייה עם ", h("span", { dir: "ltr" }, dr.share_with), " כעורך, והדביקו כאן את הקישור."),
+      (() => {
+        const link = h("input", { type: "url", dir: "ltr", placeholder: "https://drive.google.com/drive/folders/…" });
+        return h("div", { class: "row chips" }, link,
+          h("button", { onclick: (e) => act(e.target, async () => {
+            const r = await api("/api/drive", { method: "POST", body: { link: link.value } });
+            toast(r.message); if (r.ok) go("library");
+          }) }, "קשר"),
+          dr.folder_id ? h("button", { class: "primary", onclick: (e) => act(e.target, async () => {
+            const r = await api("/api/drive/sync", { method: "POST" }); toast(r.message); go("library");
+          }) }, "🔄 סנכרן עכשיו") : null);
+      })(),
+    ]));
+
+  // Ideas & dates
+  const text = h("input", { type: "text", placeholder: "רעיון לפוסט, או אירוע עם תאריך" });
+  const when = h("input", { type: "date", dir: "ltr" });
+  const anchorRows = an.anchors.map((a) => h("div", { class: "li" },
+    h("div", { class: "grow" },
+      h("div", { class: "t" }, a.kind === "idea" ? `💡 ${a.text}` : a.label),
+      h("div", { class: "hint" },
+        a.kind === "date" ? "כל שנה" : `נשארו ${a.left}`,
+        a.posts.length ? " · פוסטים: " + a.posts.map((p) => `#${p.id} (${p.status})`).join(", ") : "")),
+    h("button", { class: "danger", onclick: (e) => act(e.target, async () => {
+      await api(`/api/anchors/${a.id}`, { method: "DELETE" }); toast("🗑 נמחק"); go("library");
+    }) }, "🗑")));
+
+  show(
+    h("h2", {}, "📷 תמונות ", h("span", { class: "hint" }, `${c.unused} לא בשימוש · ${c.used} בשימוש · ${c.banned} חסומות`)),
+    h("div", { class: "row chips" }, upBtn, file), chips, bar,
+    st.items.length ? grid : h("div", { class: "empty" }, "אין תמונות כאן."),
+    nav,
+    h("h2", {}, "📁 Google Drive"), driveBox,
+    h("h2", {}, "💡 רעיונות ותאריכים"),
+    h("div", { class: "list" }, anchorRows.length ? anchorRows : h("div", { class: "li hint" }, "אין עדיין.")),
+    h("div", { class: "card" }, h("div", { class: "body" }, text, h("div", { class: "row chips" }, when,
+      h("button", { class: "primary", onclick: (e) => act(e.target, async () => {
+        const body = { text: text.value };
+        if (when.value) body.date = when.value;
+        const r = await api("/api/anchors", { method: "POST", body });
+        toast("✅ " + r.label); go("library");
+      }) }, "הוסף")),
+      h("div", { class: "hint" }, "בלי תאריך — רעיון שיופיע בפוסט הבא. עם תאריך — אירוע שנתי שהיומן ישאל עליו."))));
 }
 
 // ─────────────────────────────── shell ───────────────────────────────
@@ -241,23 +375,23 @@ async function renderCalendar() {
 const TABS = {
   today: renderToday,
   calendar: renderCalendar,
-  library: async () => view.replaceChildren(h("div", { class: "empty" }, "בקרוב")),
-  brand: async () => view.replaceChildren(h("div", { class: "empty" }, "בקרוב")),
+  library: renderLibrary,
+  brand: async () => show(h("div", { class: "empty" }, "בקרוב")),
 };
 
 function showLogin() {
   $("#tabs").hidden = true;
-  view.replaceChildren(h("div", { class: "empty" }, "פתחו את CuteBot מתוך טלגרם."));
+  show(h("div", { class: "empty" }, "פתחו את CuteBot מתוך טלגרם."));
 }
 
 async function go(tab) {
   for (const b of document.querySelectorAll("#tabs button")) b.classList.toggle("on", b.dataset.tab === tab);
   view.classList.toggle("wide", tab === "library" || tab === "brand");
-  view.replaceChildren(h("div", { class: "empty" }, "…"));
+  show(h("div", { class: "empty" }, "…"));
   try { await TABS[tab](); }
   catch (e) {
     if (e instanceof Unauthorized) showLogin();
-    else view.replaceChildren(h("div", { class: "empty" }, "⚠️ " + e.message));
+    else show(h("div", { class: "empty" }, "⚠️ " + e.message));
   }
 }
 

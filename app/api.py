@@ -7,12 +7,13 @@ logic lives in the modules the chat console already calls.
 
 from __future__ import annotations
 
+import datetime as dt
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal
 from zoneinfo import ZoneInfo
 
-from fastapi import APIRouter, Depends, Header, HTTPException
+from fastapi import APIRouter, Depends, File, Header, HTTPException, UploadFile
 from fastapi.responses import Response
 from pydantic import BaseModel
 from sqlalchemy import select
@@ -22,7 +23,7 @@ from app import anchors, brands, drive, holidays, prefs, stock, webauth
 from app.config import get_settings
 from app.db import get_session
 from app.llm import CaptionError
-from app.models import Anchor, AnchorKind, Brand, Post, PostStatus
+from app.models import Anchor, AnchorKind, Brand, Post, PostStatus, StockImage
 from app.pipeline import publish, queue, review
 from app.schemas import BAN_REASON, REJECT_REASONS
 
@@ -276,3 +277,196 @@ async def unqueue(
     dropped = await review.handle_decision(session, brand.id, post_id, "reject")
     assert dropped is not None
     return {"post": item(dropped)}
+
+
+# ─────────────────────────────── Library (CUT-91) ───────────────────────────────
+
+GRID_PAGE = 30
+UPLOAD_MAX = 30 * 1024 * 1024  # bytes per file; phone originals are well under this
+
+
+@router.get("/stock")
+async def stock_page(
+    filter: Literal["unused", "used", "banned", "drive"] | None = None,  # noqa: A002 — the query name
+    page: int = 0,
+    brand: Brand = Depends(owner),
+    session: AsyncSession = Depends(get_session),
+) -> dict[str, Any]:
+    settings = get_settings()
+    await stock.backfill_manual(session, brand, settings)
+    await session.commit()
+    items, page, pages = await stock.page_items(
+        session, brand, settings, page, only=filter, size=GRID_PAGE
+    )
+    rows = {
+        r.image_ref: r
+        for r in await session.scalars(
+            select(StockImage).where(
+                StockImage.brand_id == brand.id,
+                StockImage.image_ref.in_([it.ref for it in items]),
+            )
+        )
+    }
+    return {
+        "counts": await stock.counts(session, brand, settings),
+        "page": page,
+        "pages": pages,
+        "items": [
+            {
+                "hash": stock.ref_hash(it.ref),
+                "name": Path(it.ref).name,
+                "thumb_url": f"/api/stock/thumb/{stock.ref_hash(it.ref)}",
+                "image_url": f"/media/{it.ref}",
+                "used": it.used,
+                "last_used": it.last_used.isoformat() if it.last_used else None,
+                "banned": it.banned,
+                "description": rows[it.ref].description if it.ref in rows else None,
+                "source": rows[it.ref].source if it.ref in rows else "manual",
+            }
+            for it in items
+        ],
+    }
+
+
+class StockAction(BaseModel):
+    action: Literal["ban", "unban", "delete"]
+    hashes: list[str]
+
+
+@router.post("/stock/action")
+async def stock_action(
+    body: StockAction, brand: Brand = Depends(owner), session: AsyncSession = Depends(get_session)
+) -> dict[str, Any]:
+    """Ban / unban / delete one or more photos (the grid's multi-select). Per photo: ``ok``,
+    or why not (``missing`` / ``in use``)."""
+    settings = get_settings()
+    results: dict[str, str] = {}
+    for h in body.hashes:
+        ref = stock.ref_for_hash(settings, brand, h)
+        if ref is None:
+            results[h] = "missing"
+        elif body.action == "ban":
+            await drive.ban(session, brand.id, ref)
+            results[h] = "ok"
+        elif body.action == "unban":
+            await stock.unban_image(session, brand.id, ref)
+            await session.commit()
+            results[h] = "ok"
+        else:
+            problem = await stock.delete_image(session, brand, settings, ref)
+            await session.commit()
+            results[h] = problem or "ok"
+    return {"results": results}
+
+
+@router.post("/stock/upload")
+async def upload(
+    files: list[UploadFile] = File(...),
+    brand: Brand = Depends(owner),
+    session: AsyncSession = Depends(get_session),
+) -> dict[str, Any]:
+    """Photos from the phone, through the same path as a chat upload."""
+    settings = get_settings()
+    saved = dupes = failed = 0
+    for f in files:
+        name = Path(f.filename or "photo.jpg").name
+        content = await f.read(UPLOAD_MAX + 1)
+        if Path(name).suffix.lower() not in stock.IMPORTABLE or len(content) > UPLOAD_MAX:
+            failed += 1
+            continue
+        row, bad = await stock.save_upload(session, brand, settings, content, name, "app", None)
+        saved += row is not None
+        failed += bad
+        dupes += row is None and not bad
+    summary = stock.upload_summary(saved, dupes, failed)
+    return {"saved": saved, "dupes": dupes, "failed": failed, "summary": summary}
+
+
+@router.get("/drive")
+async def drive_status(brand: Brand = Depends(owner)) -> dict[str, Any]:
+    client = drive.client(get_settings())
+    return {
+        "enabled": client is not None,
+        "share_with": client.email if client else None,
+        "folder_id": brand.drive_folder_id,
+        "synced_at": brand.drive_synced_at.isoformat() if brand.drive_synced_at else None,
+    }
+
+
+class DriveLink(BaseModel):
+    link: str
+
+
+@router.post("/drive")
+async def drive_link(
+    body: DriveLink, brand: Brand = Depends(owner), session: AsyncSession = Depends(get_session)
+) -> dict[str, Any]:
+    client = drive.client(get_settings())
+    if client is None:
+        return {"ok": False, "message": drive.OFF}
+    ok, message = await drive.link_folder(session, brand, client, body.link)
+    return {"ok": ok, "message": message}
+
+
+@router.post("/drive/sync")
+async def drive_sync(
+    brand: Brand = Depends(owner), session: AsyncSession = Depends(get_session)
+) -> dict[str, Any]:
+    ok, message = await drive.sync_now(session, brand, get_settings())
+    return {"ok": ok, "message": message}
+
+
+@router.get("/anchors")
+async def anchor_list(
+    brand: Brand = Depends(owner), session: AsyncSession = Depends(get_session)
+) -> dict[str, Any]:
+    """Live ideas, yearly brand dates and accepted holidays, each with the posts it holds."""
+    live = await anchors.live(session, brand.id)
+    made: dict[int, list[dict[str, Any]]] = {}
+    for p in await session.scalars(
+        select(Post)
+        .where(Post.anchor_id.in_([a.id for a, _ in live]), Post.status.in_(anchors.COMMITTED))
+        .order_by(Post.id)
+    ):
+        made.setdefault(p.anchor_id or 0, []).append({"id": p.id, "status": p.status})
+    return {
+        "anchors": [
+            {
+                "id": a.id,
+                "kind": a.kind,
+                "text": a.text,
+                "label": anchors.label(a),
+                "date": a.event_date.isoformat() if a.event_date else None,
+                "left": left,
+                "posts": made.get(a.id, []),
+            }
+            for a, left in live
+        ]
+    }
+
+
+class NewAnchor(BaseModel):
+    text: str
+    date: dt.date | None = None  # dt.: a field named ``date`` shadows the type in the class
+
+
+@router.post("/anchors")
+async def anchor_add(
+    body: NewAnchor, brand: Brand = Depends(owner), session: AsyncSession = Depends(get_session)
+) -> dict[str, Any]:
+    """No date = an idea (``/idea``); a date = a yearly brand date (``/date``)."""
+    text = body.text.strip()
+    if not text:
+        raise HTTPException(status_code=422, detail="empty text")
+    kind = AnchorKind.DATE if body.date else AnchorKind.IDEA
+    row = await anchors.add(session, brand.id, kind, text, event_date=body.date)
+    return {"id": row.id, "label": anchors.label(row)}
+
+
+@router.delete("/anchors/{anchor_id}")
+async def anchor_delete(
+    anchor_id: int, brand: Brand = Depends(owner), session: AsyncSession = Depends(get_session)
+) -> dict[str, Any]:
+    if not await anchors.delete(session, brand.id, anchor_id):
+        raise HTTPException(status_code=404, detail="anchor not found")
+    return {"deleted": anchor_id}

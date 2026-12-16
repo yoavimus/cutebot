@@ -877,10 +877,7 @@ async def _cmd_mode(
 async def _set_mode(
     session: AsyncSession, notifier: TelegramNotifier, brand: Brand, want: str
 ) -> None:
-    await prefs.set(session, brand.id, prefs.MODE, want)
-    scheduler = notifier.scheduler
-    if scheduler is not None:
-        sched.apply_mode(scheduler, want)
+    await sched.set_mode(session, notifier.scheduler, brand.id, want)
     if want == prefs.LEARNING:
         n = await queue.queue_length(session, brand.id)
         queued = f" {n} queued post(s) stay queued." if n else ""
@@ -975,8 +972,6 @@ async def _cmd_schedule(
     sub, _, rest = args.partition(" ")
     sub, rest = sub.lower(), rest.strip()
     scheduler = notifier.scheduler
-    tz = settings.schedule_tz
-    paused = await prefs.mode(session, brand.id) == prefs.LEARNING
 
     if sub == "":
         text, keyboard = await _schedule_view(session, notifier, brand, settings)
@@ -988,34 +983,27 @@ async def _cmd_schedule(
         except ValueError as exc:
             await notifier.send_message(f"{exc}\n{_SCHEDULE_USAGE}")
             return
-        await prefs.set(session, brand.id, prefs.POSTING_SLOTS, prefs.format_slots(slots))
-        if scheduler is not None:
-            sched.apply_slots(scheduler, slots, tz, paused=paused)
+        await sched.set_slots(session, scheduler, brand.id, slots, settings)
     elif sub == "generate":
         try:
             cron = prefs.parse_generation(rest)
         except ValueError:
             await notifier.send_message(f"Bad time or cron.\n{_SCHEDULE_USAGE}")
             return
-        await prefs.set(session, brand.id, prefs.GENERATION_CRON, cron)
-        if scheduler is not None:
-            sched.reschedule_generation(scheduler, cron, tz)
+        await sched.set_generation(session, scheduler, brand.id, cron, settings)
     elif sub == "expire":
-        if rest.lower() not in prefs.EXPIRE_CHOICES and not (rest.isdigit() and int(rest) > 0):
+        try:
+            await prefs.set(session, brand.id, prefs.EXPIRE_DAYS, prefs.parse_expire(rest))
+        except ValueError:
             await notifier.send_message(_SCHEDULE_USAGE)
             return
-        await prefs.set(session, brand.id, prefs.EXPIRE_DAYS, rest.lower())
     elif sub == "calendar":
         if rest.lower() not in ("on", "off"):
             await notifier.send_message(_SCHEDULE_USAGE)
             return
         await prefs.set(session, brand.id, holidays.CALENDAR, rest.lower())
     elif sub == "reset":
-        await prefs.delete(session, brand.id, prefs.POSTING_SLOTS)
-        await prefs.delete(session, brand.id, prefs.GENERATION_CRON)
-        if scheduler is not None:
-            sched.apply_slots(scheduler, settings.posting_slots_list, tz, paused=paused)
-            sched.reschedule_generation(scheduler, settings.generation_cron, tz)
+        await sched.reset_schedule(session, scheduler, brand.id, settings)
     else:
         await notifier.send_message(_SCHEDULE_USAGE)
         return
