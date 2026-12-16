@@ -8,19 +8,21 @@ logic lives in the modules the chat console already calls.
 from __future__ import annotations
 
 from datetime import datetime, timedelta
+from pathlib import Path
 from typing import Any, Literal
 from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Depends, Header, HTTPException
+from fastapi.responses import Response
 from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app import anchors, brands, holidays, prefs, webauth
+from app import anchors, brands, drive, holidays, prefs, stock, webauth
 from app.config import get_settings
 from app.db import get_session
 from app.llm import CaptionError
-from app.models import AnchorKind, Brand, Post, PostStatus
+from app.models import Anchor, AnchorKind, Brand, Post, PostStatus
 from app.pipeline import publish, queue, review
 from app.schemas import BAN_REASON, REJECT_REASONS
 
@@ -48,6 +50,7 @@ def item(post: Post) -> dict[str, Any]:
         "id": post.id,
         "status": post.status,
         "image_url": f"/media/{post.image_ref}",
+        "thumb_url": f"/api/stock/thumb/{stock.ref_hash(post.image_ref)}",
         "caption_he": post.caption_he,
         "caption_en": post.caption_en,
         "anchor": anchors.label(post.anchor) if post.anchor else None,
@@ -61,6 +64,19 @@ async def _own(session: AsyncSession, brand: Brand, post_id: int) -> Post:
     if post is None:
         raise HTTPException(status_code=404, detail="post not found")
     return post
+
+
+@router.get("/stock/thumb/{ref_hash}")
+async def thumb(ref_hash: str, brand: Brand = Depends(owner)) -> Response:
+    settings = get_settings()
+    ref = stock.ref_for_hash(settings, brand, ref_hash)
+    if ref is None:
+        raise HTTPException(status_code=404, detail="not found")
+    return Response(
+        stock.thumbnail(Path(settings.stock_images_dir) / ref),
+        media_type="image/jpeg",
+        headers={"Cache-Control": "private, max-age=86400"},
+    )
 
 
 @router.get("/me")
@@ -106,7 +122,7 @@ async def verdict(
     post = await review.handle_decision(session, brand.id, post_id, body.decision, body.reason)
     assert post is not None
     if body.reason == BAN_REASON and post.status == PostStatus.REJECTED:
-        await review.ban_post_image(session, post)
+        await drive.ban(session, brand.id, post.image_ref)
     return {"post": item(post), "changed": before != post.status}
 
 
@@ -181,10 +197,18 @@ async def calendar(
     ]
 
     days = [now.date() + timedelta(days=d) for d in range(HORIZON_DAYS)]
+    held = await session.scalars(  # spent ones too: the date is still on the calendar
+        select(Anchor).where(
+            Anchor.brand_id == brand.id,
+            Anchor.kind == AnchorKind.HOLIDAY,
+            Anchor.deleted_at.is_(None),
+            Anchor.event_date.between(days[0], days[-1]),
+        )
+    )
     dated: list[dict[str, Any]] = [
         {"date": a.event_date.isoformat(), "label": anchors.label(a), "kind": a.kind}
-        for a, _ in await anchors.live(session, brand.id)
-        if a.kind == AnchorKind.HOLIDAY and a.event_date and days[0] <= a.event_date <= days[-1]
+        for a in held
+        if a.event_date
     ]
     calendar_on = await prefs.get(session, brand.id, holidays.CALENDAR, "off") == "on"
     for day in days:

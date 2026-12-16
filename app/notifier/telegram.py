@@ -1264,69 +1264,31 @@ async def _calendar_callback(
     await notifier.edit_control(cb["message"], f"{cb['message'].get('text', '')}\n\n{result}", [])
 
 
-_DRIVE_OFF = "Google Drive is not set up on this server (GOOGLE_SERVICE_ACCOUNT_JSON is blank)."
-
-
 async def _cmd_drive(
     session: AsyncSession, notifier: TelegramNotifier, brand: Brand, args: str, settings: Settings
 ) -> None:
     """``/drive`` = the address to share with; ``/drive <link|id>`` = verify and link."""
     client = drive.client(settings)
     if client is None:
-        await notifier.send_message(_DRIVE_OFF)
+        await notifier.send_message(drive.OFF)
         return
-    share = (
-        f"Share a Google Drive folder with {client.email} as Editor (the bot files posted "
-        "and banned photos into sub-folders), then send /drive <folder link>."
-    )
     if not args:
-        lines = [share]
+        lines = [drive.share_hint(client)]
         if brand.drive_folder_id:
             when = brand.drive_synced_at
             last = f"{when:%d %b %H:%M} UTC" if when else "never"
             lines.append(f"Linked folder: {brand.drive_folder_id} · last sync {last} · /sync")
         await notifier.send_message("\n".join(lines))
         return
-    folder_id = drive.parse_folder_id(args)
-    if folder_id is None:
-        await notifier.send_message("That is not a Drive folder link. " + share)
-        return
-    try:
-        meta = await client.get(folder_id)
-        if meta.get("mimeType") != drive.FOLDER_MIME:
-            await notifier.send_message("That link is a file, not a folder.")
-            return
-        n = len(await client.list_images(folder_id))
-    except drive.DriveError as exc:
-        if exc.status in (403, 404):
-            await notifier.send_message(f"I can't see that folder. {share}")
-        else:
-            await notifier.send_message(f"Drive error ({exc.status}): {exc}")
-        return
-    brand.drive_folder_id = folder_id
-    await session.commit()
-    await notifier.send_message(
-        f"Linked “{meta.get('name', folder_id)}” — {n} photo(s) in it. "
-        "/sync imports them now; new ones are pulled nightly."
-    )
+    _, message = await drive.link_folder(session, brand, client, args)
+    await notifier.send_message(message)
 
 
 async def _cmd_sync(
     session: AsyncSession, notifier: TelegramNotifier, brand: Brand, args: str, settings: Settings
 ) -> None:
-    client = drive.client(settings)
-    if client is None:
-        await notifier.send_message(_DRIVE_OFF)
-        return
-    if not brand.drive_folder_id:
-        await notifier.send_message("No Drive folder linked yet — /drive shows how.")
-        return
-    try:
-        n = await drive.sync(session, brand, settings, client)
-    except drive.DriveError as exc:
-        await notifier.send_message(f"Drive sync failed ({exc.status}): {exc}")
-        return
-    await notifier.send_message(f"Drive sync: {n} new photo{'s' if n != 1 else ''} imported.")
+    _, message = await drive.sync_now(session, brand, settings)
+    await notifier.send_message(message)
 
 
 _HANDLERS: dict[str, Any] = {
@@ -1379,14 +1341,7 @@ class _Album:
 _albums: dict[str, _Album] = {}
 
 
-def _upload_summary(saved: int, dupes: int, failed: int = 0, idea: str = "") -> str:
-    parts = [f"Saved {saved} photo{'s' if saved != 1 else ''}"]
-    if dupes:
-        parts.append(f"{dupes} duplicate{'s' if dupes != 1 else ''} skipped")
-    if failed:
-        parts.append(f"{failed} failed")
-    text = ", ".join(parts)
-    return f"{text}\n💡 Idea saved: {idea}" if idea else text
+_upload_summary = stock.upload_summary
 
 
 async def _download_telegram_file(
@@ -1437,17 +1392,11 @@ async def _handle_upload(
     else:
         content, file_path = got
         ext = ext if ext in stock.IMPORTABLE else Path(file_path).suffix.lower() or ".jpg"
-        stock_dir = stock.brand_dir(settings, brand.stock_prefix)
-        stock_dir.mkdir(parents=True, exist_ok=True)
-        dest = stock.unique_path(stock_dir, (Path(name).stem or Path(file_path).stem) + ext)
-        dest.write_bytes(content)
-        try:
-            row = await stock.register(session, brand, dest, "telegram", file_id, settings)
-        except Exception:  # noqa: BLE001 — an unreadable HEIC must not lose the rest of an album
-            logger.exception("Could not import %s", dest)
-            dest.unlink(missing_ok=True)
-            row, failed = None, 1
-        await session.commit()
+        filename = (Path(name).stem or Path(file_path).stem) + ext
+        row, bad = await stock.save_upload(
+            session, brand, settings, content, filename, "telegram", file_id
+        )
+        failed = int(bad)
         saved, dupe = int(row is not None), int(row is None and not failed)
 
     # A caption makes the photo an idea (M12.1); an album carries it on one item.
@@ -1555,13 +1504,12 @@ async def _browse_callback(
     if kind not in ("b", "d"):
         await notifier.answer_callback(cb["id"], "Gone")
         return
-    ref = next((r for r in stock.brand_refs(settings, brand) if stock.ref_hash(r) == val), None)
+    ref = stock.ref_for_hash(settings, brand, val)
     if ref is None:
         await notifier.answer_callback(cb["id"], "Already gone")
         return
     if kind == "b":
-        await stock.ban_image(session, brand.id, ref)
-        await drive.write_back(session, brand.id, ref, drive.BANNED)
+        await drive.ban(session, brand.id, ref)
         toast = "🚫 Banned"
     else:
         problem = await stock.delete_image(session, brand, settings, ref)
@@ -1762,7 +1710,7 @@ async def process_callback(
             toast = "🤏 Almost" if almost else "❌ Rejected"
             toast += f" ({reason_str})" if reason else ""
         if reason == _BAN_REASON and post.status == PostStatus.REJECTED:
-            await review.ban_post_image(session, post)
+            await drive.ban(session, brand.id, post.image_ref)
             toast = "❌ Rejected · 🚫 image banned"
 
         changed = pre_status != post.status

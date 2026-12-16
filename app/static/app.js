@@ -176,11 +176,71 @@ async function renderToday() {
   b.hidden = !t.suggested.length;
 }
 
+// ─────────────────────────────── Calendar ───────────────────────────────
+
+const DAY_FMT = new Intl.DateTimeFormat("he-IL", { weekday: "long", day: "numeric", month: "long" });
+const TIME_FMT = new Intl.DateTimeFormat("he-IL", { hour: "2-digit", minute: "2-digit" });
+const firstLine = (t) => (t || "").split("\n").find((l) => l.trim()) || "";
+
+async function renderCalendar() {
+  const c = await api("/api/calendar");
+  const out = [];
+  if (c.learning) out.push(h("div", { class: "banner" }, "🎓 מצב למידה — שום דבר לא מתפרסם. אפשר לסדר את התור, אבל לא לפרסם."));
+  const byDay = new Map();
+  const later = [];
+  const add = (date, row) => { if (!byDay.has(date)) byDay.set(date, []); byDay.get(date).push(row); };
+  const last = c.queue.length - 1;
+  c.queue.forEach((p, i) => {
+    const btn = (label, title, fn, hide) => hide ? null : h("button", { title, onclick: (e) => act(e.target, fn) }, label);
+    const row = h("div", { class: "li" },
+      authImg(p.thumb_url, { alt: "" }),
+      h("div", { class: "grow" },
+        h("div", { class: "hint" }, p.slot ? TIME_FMT.format(new Date(p.slot)) : `#${p.id} · מקום ${p.queue_position}`),
+        h("div", { class: "t", dir: "rtl" }, firstLine(p.caption_he)),
+        p.anchor ? h("div", { class: "anchor" }, p.anchor) : null),
+      btn("↑", "מוקדם יותר", async () => { await api(`/api/posts/${p.id}/move`, { method: "POST", body: { direction: "up" } }); go("calendar"); }, i === 0),
+      btn("↓", "מאוחר יותר", async () => { await api(`/api/posts/${p.id}/move`, { method: "POST", body: { direction: "down" } }); go("calendar"); }, i === last),
+      btn("▶", "פרסם עכשיו", async () => {
+        if (!(await confirmBox(`לפרסם את #${p.id} עכשיו?`))) return;
+        const r = await api(`/api/posts/${p.id}/publish-now`, { method: "POST" });
+        toast(r.post.status === "published" ? "✅ פורסם" : "⚠️ הפרסום נכשל");
+        go("calendar");
+      }, c.learning),
+      btn("✕", "הוצא מהתור", async () => {
+        if (!(await confirmBox(`להוציא את #${p.id} מהתור?`))) return;
+        await api(`/api/posts/${p.id}/unqueue`, { method: "POST" });
+        toast("❌ הוצא מהתור");
+        go("calendar");
+      }));
+    if (p.slot) add(p.slot.slice(0, 10), [p.slot, row]); else later.push(row);
+  });
+  for (const d of c.dated) {
+    const icon = d.kind === "holiday" ? "🎉" : "📅";
+    add(d.date, ["", h("div", { class: "li" }, h("div", { class: "grow" }, h("div", {}, d.label.startsWith("📅") || d.label.startsWith("🕎") ? d.label : `${icon} ${d.label}`)))]);
+  }
+  const days = [...byDay.keys()].sort();
+  if (!days.length && !later.length) out.push(h("div", { class: "empty" }, "התור ריק — אשרו הצעות בלשונית היום."));
+  for (const day of days) {
+    const rows = byDay.get(day).sort((a, b) => (a[0] || "").localeCompare(b[0] || "")).map((r) => r[1]);
+    out.push(h("div", { class: "day" }, DAY_FMT.format(new Date(day + "T12:00:00"))), h("div", { class: "list" }, rows));
+  }
+  if (later.length) out.push(h("div", { class: "day" }, c.learning ? "בתור (מושהה)" : "בהמשך"), h("div", { class: "list" }, later));
+  if (c.failed.length) {
+    out.push(h("div", { class: "day" }, "⚠️ נכשלו"), h("div", { class: "list" }, c.failed.map((p) =>
+      h("div", { class: "li" }, authImg(p.thumb_url, { alt: "" }),
+        h("div", { class: "grow" }, h("div", { class: "t" }, firstLine(p.caption_he))),
+        h("button", { class: "primary", onclick: (e) => act(e.target, async () => {
+          await api(`/api/posts/${p.id}/requeue`, { method: "POST" }); toast("↩︎ חזר לתור"); go("calendar");
+        }) }, "↩︎")))));
+  }
+  view.replaceChildren(...out);
+}
+
 // ─────────────────────────────── shell ───────────────────────────────
 
 const TABS = {
   today: renderToday,
-  calendar: async () => view.replaceChildren(h("div", { class: "empty" }, "בקרוב")),
+  calendar: renderCalendar,
   library: async () => view.replaceChildren(h("div", { class: "empty" }, "בקרוב")),
   brand: async () => view.replaceChildren(h("div", { class: "empty" }, "בקרוב")),
 };

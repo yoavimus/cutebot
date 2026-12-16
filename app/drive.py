@@ -250,3 +250,60 @@ async def write_back(session: AsyncSession, brand_id: int, image_ref: str, subfo
         logger.info("Drive write-back: %s → %s/.", image_ref, subfolder)
     except Exception:  # noqa: BLE001 — publish/ban already happened; Drive is a courtesy
         logger.exception("Drive write-back to %s/ failed for %s.", subfolder, image_ref)
+
+
+OFF = "Google Drive is not set up on this server (GOOGLE_SERVICE_ACCOUNT_JSON is blank)."
+
+
+def share_hint(drive: Drive) -> str:
+    return (
+        f"Share a Google Drive folder with {drive.email} as Editor (the bot files posted "
+        "and banned photos into sub-folders), then send /drive <folder link>."
+    )
+
+
+async def link_folder(
+    session: AsyncSession, brand: Brand, drive: Drive, text: str
+) -> tuple[bool, str]:
+    """Verify a folder link the owner sent and link it to the brand. ``(ok, owner text)``;
+    the chat's ``/drive <link>`` and the mini app both say exactly this. Commits."""
+    folder_id = parse_folder_id(text)
+    if folder_id is None:
+        return False, "That is not a Drive folder link. " + share_hint(drive)
+    try:
+        meta = await drive.get(folder_id)
+        if meta.get("mimeType") != FOLDER_MIME:
+            return False, "That link is a file, not a folder."
+        n = len(await drive.list_images(folder_id))
+    except DriveError as exc:
+        if exc.status in (403, 404):
+            return False, f"I can't see that folder. {share_hint(drive)}"
+        return False, f"Drive error ({exc.status}): {exc}"
+    brand.drive_folder_id = folder_id
+    await session.commit()
+    return True, (
+        f"Linked “{meta.get('name', folder_id)}” — {n} photo(s) in it. "
+        "/sync imports them now; new ones are pulled nightly."
+    )
+
+
+async def sync_now(session: AsyncSession, brand: Brand, settings: Settings) -> tuple[bool, str]:
+    """``/sync`` and the app's sync button: ``(ok, owner text)``."""
+    drive = client(settings)
+    if drive is None:
+        return False, OFF
+    if not brand.drive_folder_id:
+        return False, "No Drive folder linked yet — /drive shows how."
+    try:
+        n = await sync(session, brand, settings, drive)
+    except DriveError as exc:
+        return False, f"Drive sync failed ({exc.status}): {exc}"
+    return True, f"Drive sync: {n} new photo{'s' if n != 1 else ''} imported."
+
+
+async def ban(session: AsyncSession, brand_id: int, image_ref: str) -> None:
+    """🚫 Ban a photo (chat reject chip, stock browser, mini app): it never comes back, and
+    its Drive file moves to ``banned/``. Commits."""
+    await stock.ban_image(session, brand_id, image_ref)
+    await session.commit()
+    await write_back(session, brand_id, image_ref, BANNED)
