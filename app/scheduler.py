@@ -18,10 +18,11 @@ from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from app import brands, drive, prefs, stock
+from app import brands, drive, holidays, prefs, stock
 from app.config import Settings
+from app.models import Brand
 from app.notifier.base import Notifier
-from app.pipeline import generate, publish, review
+from app.pipeline import generate, publish, queue, review
 
 logger = logging.getLogger(__name__)
 
@@ -109,6 +110,19 @@ def next_runs(scheduler: CuteScheduler) -> dict[str, datetime | None]:
     return {job.id: getattr(job, "next_run_time", None) for job in scheduler.get_jobs()}
 
 
+def holidays_card(ev: holidays.Event) -> tuple[str, list[list[dict[str, str]]]]:
+    """The calendar ask (M12.3): ``cal:<1|2|no|never>:<key>:<yyyymmdd>`` — stateless, the
+    key and date ride in the callback data."""
+    icon = "🕎" if ev.key == "h:Chanuka" else "📅"
+    tail = f"{ev.key}:{ev.when:%Y%m%d}"
+
+    def btn(label: str, what: str) -> dict[str, str]:
+        return {"text": label, "callback_data": f"cal:{what}:{tail}"}
+
+    text = f"{icon} {ev.text} in {holidays.ASK_DAYS} days ({ev.when:%a %d %b}) — post about it?"
+    return text, [[btn("✅ 1", "1"), btn("✅ 2", "2"), btn("❌", "no"), btn("🚫 never", "never")]]
+
+
 def build_scheduler(
     sessionmaker: async_sessionmaker[AsyncSession],
     notifier: Notifier,
@@ -135,10 +149,11 @@ def build_scheduler(
             try:
                 async with sessionmaker() as session:
                     to_owner = notifier.for_brand(brand)
-                    posts = await generate.generate_batch(session, brand)
+                    waiting: list[str] = []
+                    posts = await generate.generate_batch(session, brand, waiting=waiting)
                     await review.send_for_review(posts, to_owner)
                     warning = await stock.low_stock_message(
-                        session, brand, settings, len(posts), settings.batch_size
+                        session, brand, settings, len(posts), settings.batch_size, waiting
                     )
                     if warning:
                         await to_owner.send_message(warning)
@@ -157,6 +172,7 @@ def build_scheduler(
         for brand in tenants:
             try:
                 async with sessionmaker() as session:
+                    await _drop_past(session, brand)
                     await publish.publish_next(session, brand.id)
             except Exception:
                 logger.exception("Publishing failed for brand %s.", brand.id)
@@ -164,7 +180,62 @@ def build_scheduler(
     async def trash_tick() -> None:
         logger.info("Stock trash purge: %d file(s) removed.", stock.purge_trash(settings))
 
+    async def describe_tick() -> None:
+        """Nightly: describe photos that have no description yet (M12.2)."""
+        async with sessionmaker() as session:
+            tenants = await brands.all_brands(session)
+        for brand in tenants:
+            try:
+                async with sessionmaker() as session:
+                    n = await stock.describe_missing(session, brand, settings)
+                logger.info("Described %d photo(s) for brand %s.", n, brand.id)
+            except Exception:
+                logger.exception("Describing photos failed for brand %s.", brand.id)
+
+    async def _drop_past(session: AsyncSession, brand: Brand) -> None:
+        for post in await queue.expire_past(session, brand.id):
+            text = post.anchor.text if post.anchor else f"#{post.id}"
+            await notifier.for_brand(brand).send_message(f"⌛ {text} post expired, dropped.")
+
+    async def daily_tick() -> None:
+        """Owner-facing daily job (M12): expire stale suggestions and past-dated posts, then
+        ask about the calendar events a week ahead."""
+        async with sessionmaker() as session:
+            tenants = await brands.all_brands(session)
+        for brand in tenants:
+            try:
+                async with sessionmaker() as session:
+                    n = await review.expire_suggestions(session, brand.id)
+                    await _drop_past(session, brand)
+                    events = await holidays.to_ask(session, brand.id, queue.today_local())
+                to_owner = notifier.for_brand(brand)
+                if n:
+                    await to_owner.send_message(
+                        f"⌛ Expired {n} unreviewed suggestion{'s' if n != 1 else ''} "
+                        "(older than the limit in /schedule)."
+                    )
+                for ev in events:
+                    text, keyboard = holidays_card(ev)
+                    await to_owner.send_message(text, keyboard=keyboard)
+            except Exception:
+                logger.exception("Daily job failed for brand %s.", brand.id)
+
     scheduler.posting_tick = posting_tick
+    scheduler.add_job(
+        describe_tick,
+        CronTrigger(hour=3, minute=45, timezone=tz),
+        id="describe-stock",
+        replace_existing=True,
+        misfire_grace_time=3600,
+    )
+    scheduler.add_job(
+        daily_tick,
+        # a waking hour, not next to the 03:30 purge: this one DMs the owner
+        CronTrigger(hour=8, minute=0, timezone=tz),
+        id="daily",
+        replace_existing=True,
+        misfire_grace_time=3600,
+    )
     scheduler.add_job(
         trash_tick,
         CronTrigger(hour=3, minute=30, timezone=tz),

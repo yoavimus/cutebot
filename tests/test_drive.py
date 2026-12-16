@@ -402,10 +402,13 @@ async def test_drive_link_then_sync_and_stock_button(
     assert "con:sync" in datas
 
 
-async def test_stock_menu_has_no_sync_button_without_a_folder(session: AsyncSession) -> None:
+async def test_stock_menu_offers_link_instead_of_sync_without_a_folder(
+    session: AsyncSession,
+) -> None:
     n = await _say(session, "/stock", Settings(google_service_account_json=""))
     datas = [b["callback_data"] for row in n.keyboards[0] or [] for b in row]
     assert "con:sync" not in datas
+    assert "con:drive" in datas
 
 
 async def test_sync_without_folder_says_how(session: AsyncSession, fake: FakeDrive) -> None:

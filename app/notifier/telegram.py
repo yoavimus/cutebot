@@ -28,7 +28,7 @@ import logging
 import re
 import sys
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -37,11 +37,20 @@ import httpx
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app import brands, distill, drive, learning, prefs, stock
+from app import anchors, brands, distill, drive, holidays, learning, prefs, stock
 from app import scheduler as sched
 from app.config import Settings, get_settings
 from app.llm import CaptionError
-from app.models import BannedImage, Brand, Decision, Post, PostStatus
+from app.models import (
+    Anchor,
+    AnchorKind,
+    BannedImage,
+    Brand,
+    Decision,
+    Post,
+    PostStatus,
+    StockImage,
+)
 from app.pipeline import queue, review
 from app.pipeline.review import apply_edit, handle_decision
 from app.render import image_path, render_full_caption
@@ -87,10 +96,17 @@ _COMMANDS: list[tuple[str, str, str, str]] = [
     ("Pipeline", "generate", "Generate", "[n] — draft n posts now"),
     ("Pipeline", "postnow", "", "[id] — publish next, or post #id"),
     ("Pipeline", "requeue", "", "<id> — put a failed post back in the queue"),
-    ("Library", "stock", "", "[unban <file>] — counts, banned list"),
+    ("Library", "idea", "Idea", "[text] — a post will be about it; no text lists ideas"),
+    ("Library", "date", "Date", "YYYY-MM-DD <text> — a yearly brand date to post about"),
+    ("Library", "stock", "", "[unban <file>] — counts, anchors, banned list"),
     ("Library", "drive", "", "[folder link] — link a shared Google Drive folder"),
     ("Library", "sync", "", "— import new photos from the Drive folder now"),
-    ("Settings", "schedule", "", "[post 12:00,18:00 | generate 09:00 | reset]"),
+    (
+        "Settings",
+        "schedule",
+        "",
+        "[post 12:00,18:00 | generate 09:00 | expire 7 | calendar on | reset]",
+    ),
     ("Settings", "mode", "", "[learning|live] — learning: ✅ = Keep, nothing posts"),
     ("Settings", "distill", "", "— from recent feedback"),
     ("Settings", "brand", "", "— show the current brand text"),
@@ -142,7 +158,7 @@ class TelegramNotifier:
         if not self._settings.telegram_bot_token or not self._chat_id:
             logger.warning("Telegram not configured — skipping send for post %s.", post.id)
             return
-        caption = render_full_caption(post, self._settings)
+        caption = _card_body(post, self._settings)
         photo_path = image_path(post, self._settings)
         keyboard = {
             "inline_keyboard": [
@@ -323,7 +339,10 @@ class TelegramNotifier:
             if almost:
                 row.insert(0, _btn("🔁 Retry", f"retry:{pid}"))
         else:
-            label = "✅ Published" if post.status == PostStatus.PUBLISHED else f"[{post.status}]"
+            label = {
+                PostStatus.PUBLISHED: "✅ Published",
+                PostStatus.EXPIRED: "⌛ Expired",
+            }.get(post.status, f"[{post.status}]")
             row = []
         await self._edit_card(cb_message, label, [row] if row else [])
 
@@ -412,7 +431,7 @@ class TelegramNotifier:
 
     async def show_edited(self, chat_id: int, card_id: int, post: Post) -> None:
         """Re-render the review card with the final caption + ``✅ Approved (edited)``."""
-        body = f"{render_full_caption(post, self._settings)}\n\n✅ Approved (edited)"
+        body = f"{_card_body(post, self._settings)}\n\n✅ Approved (edited)"
         keyboard = {
             "inline_keyboard": [
                 [
@@ -453,6 +472,12 @@ class TelegramNotifier:
         if not almost:  # the image was fine by definition on an Almost
             last.insert(0, _btn("🚫 Ban image", f"reason:{post_id}:{_BAN_REASON}"))
         await self._edit_card(cb_message, "What's off?" if almost else "Why reject?", [chips, last])
+
+
+def _card_body(post: Post, settings: Settings) -> str:
+    """The review card's text: the anchor line (M12), then the publishable caption."""
+    caption = render_full_caption(post, settings)
+    return f"{anchors.label(post.anchor)}\n\n{caption}" if post.anchor else caption
 
 
 def _btn(text: str, data: str) -> dict[str, str]:
@@ -552,6 +577,7 @@ _BRAND_SHOW_LIMIT = 3500  # inside Telegram's 4096-char cap, with the <pre> wrap
 _DISTILL_DIFF_LIMIT = 3000  # keeps rationale + diff inside Telegram's 4096-char message cap
 _EDITABLE = (PostStatus.SUGGESTED, PostStatus.APPROVED)
 _TERMINAL_CB = {PostStatus.PUBLISHING, PostStatus.PUBLISHED, PostStatus.FAILED}
+_CARD_VERBS = {"approve", "keep", "reject", "almost", "reason", "almostr", "fix"}
 
 
 # ─────────────────────────────── status helper ───────────────────────────────
@@ -709,6 +735,21 @@ async def _cmd_stock(
     keyboard: list[list[dict[str, str]]] = [[_btn("🖼 Browse", "stk:p:0")]]
     if brand.drive_folder_id:
         keyboard[0].append(_btn("🔄 Sync Drive", "con:sync"))
+    else:
+        keyboard[0].append(_btn("📁 Link Drive", "con:drive"))
+    live = await anchors.live(session, brand.id)
+    n_ideas = sum(a.kind == AnchorKind.IDEA for a, _ in live)
+    lines.append(f"{c['total']} images · {n_ideas} ideas · {len(live) - n_ideas} dates")
+    if live:
+        lines.append("<b>Anchors</b>")
+        trash = []
+        for i, (a, left) in enumerate(live[:_LIST_ROWS], 1):
+            note = "yearly" if a.kind == AnchorKind.DATE else f"{left} left"
+            lines.append(f"{i}. {e(anchors.label(a))} ({note})")
+            trash.append(_btn(f"🗑 {i}", f"anc:del:{a.id}"))
+        keyboard += [trash[j : j + 5] for j in range(0, len(trash), 5)]
+        if len(live) > _LIST_ROWS:
+            lines.append(f"… +{len(live) - _LIST_ROWS} more anchors")
     for ref in banned[:_LIST_ROWS]:
         data = f"unban:{ref}"
         if len(data.encode()) <= _CALLBACK_DATA_MAX:
@@ -733,10 +774,13 @@ async def _cmd_generate(
         await notifier.send_message(f"Capped at {_GENERATE_MAX} per /generate.")
         n = _GENERATE_MAX
     n = max(n, 1)
-    posts = await generate.generate_batch(session, brand, n=n)
+    waiting: list[str] = []
+    posts = await generate.generate_batch(session, brand, n=n, waiting=waiting)
     await _rev.send_for_review(posts, notifier)
     await notifier.send_message(f"Generated {len(posts)} post(s) — check your review DMs.")
-    if warning := await stock.low_stock_message(session, brand, settings, len(posts), n):
+    if warning := await stock.low_stock_message(
+        session, brand, settings, len(posts), n, waiting
+    ):
         await notifier.send_message(warning)
 
 
@@ -819,7 +863,8 @@ async def _set_mode(
 
 _SCHEDULE_USAGE = (
     "Usage: /schedule · /schedule post 12:00,18:00 (1–6 HH:MM) · "
-    '/schedule generate 09:00 | "0 9 * * 1-5" · /schedule reset'
+    '/schedule generate 09:00 | "0 9 * * 1-5" · /schedule expire 7|never · '
+    "/schedule calendar on|off · /schedule reset"
 )
 
 
@@ -831,8 +876,13 @@ _PICK_HOURS = range(7, 23)  # the hour grid: 07…22, four per row
 _SIMPLE_CRON = re.compile(r"^0 (\d{1,2}) \* \* \*$")
 
 
-def _schedule_keyboard(slots: list[tuple[int, int]], cron: str) -> list[list[dict[str, str]]]:
-    """Tap-to-edit: ✖ per slot, + Add slot, generation hour, reset.
+def _schedule_keyboard(
+    slots: list[tuple[int, int]],
+    cron: str,
+    expire: int | None = prefs.EXPIRE_DEFAULT,
+    calendar: bool = False,
+) -> list[list[dict[str, str]]]:
+    """Tap-to-edit: ✖ per slot, + Add slot, generation hour, expiry, reset.
     ponytail: buttons work in whole hours; minutes still go through the typed command."""
     rows = [
         [_btn(f"✖ {h:02d}:{m:02d}", f"sch:del:{h:02d}{m:02d}") for h, m in slots[i : i + 3]]
@@ -841,6 +891,15 @@ def _schedule_keyboard(slots: list[tuple[int, int]], cron: str) -> list[list[dic
     m = _SIMPLE_CRON.match(cron)
     gen = f"⏰ Generate {int(m[1]):02d}:00" if m else "⏰ Generate at…"
     rows.append([_btn("＋ Add slot", "sch:pick:add"), _btn(gen, "sch:pick:gen")])
+    current = prefs.NEVER if expire is None else str(expire)
+    rows.append(
+        [
+            _btn(f"⌛ {v}{_tick(v == current)}", f"sch:exp:{v}")
+            for v in prefs.EXPIRE_CHOICES
+        ]
+    )
+    state, flip = ("on", "off") if calendar else ("off", "on")
+    rows.append([_btn(f"📅 Calendar: {state}", f"sch:cal:{flip}")])
     rows.append([_btn("↺ Reset to defaults", "sch:reset")])
     return rows
 
@@ -866,9 +925,17 @@ async def _schedule_view(
         job_id = f"posting-{hh:02d}{mm:02d}"
         if job_id in runs:
             lines.append(f"  {hh:02d}:{mm:02d} next: {_fmt_next(runs[job_id])}")
+    expire = await prefs.expire_days(session, brand.id)
+    lines.append(f"expire unreviewed after: {'never' if expire is None else f'{expire} days'}")
+    calendar = await prefs.get(session, brand.id, holidays.CALENDAR, "off") == "on"
+    lines.append(
+        "calendar: on — asks a week before holidays and /date dates"
+        if calendar
+        else "calendar: off"
+    )
     if await prefs.mode(session, brand.id) == prefs.LEARNING:
         lines.append("🎓 learning mode — slots are paused")
-    return "\n".join(lines), _schedule_keyboard(slots, cron)
+    return "\n".join(lines), _schedule_keyboard(slots, cron, expire, calendar)
 
 
 async def _cmd_schedule(
@@ -902,6 +969,16 @@ async def _cmd_schedule(
         await prefs.set(session, brand.id, prefs.GENERATION_CRON, cron)
         if scheduler is not None:
             sched.reschedule_generation(scheduler, cron, tz)
+    elif sub == "expire":
+        if rest.lower() not in prefs.EXPIRE_CHOICES and not (rest.isdigit() and int(rest) > 0):
+            await notifier.send_message(_SCHEDULE_USAGE)
+            return
+        await prefs.set(session, brand.id, prefs.EXPIRE_DAYS, rest.lower())
+    elif sub == "calendar":
+        if rest.lower() not in ("on", "off"):
+            await notifier.send_message(_SCHEDULE_USAGE)
+            return
+        await prefs.set(session, brand.id, holidays.CALENDAR, rest.lower())
     elif sub == "reset":
         await prefs.delete(session, brand.id, prefs.POSTING_SLOTS)
         await prefs.delete(session, brand.id, prefs.GENERATION_CRON)
@@ -924,7 +1001,8 @@ async def _schedule_callback(
     settings: Settings,
 ) -> None:
     """``sch:view`` / ``sch:pick:add|gen`` / ``sch:add:H`` / ``sch:del:HHMM`` / ``sch:gen:H`` /
-    ``sch:reset`` — every edit is replayed through ``_cmd_schedule`` so one path applies it."""
+    ``sch:exp:<3|7|14|never>`` / ``sch:cal:on|off`` / ``sch:reset`` — every edit is replayed through
+    ``_cmd_schedule`` so one path applies it."""
     what, _, val = arg.partition(":")
     slots = await prefs.posting_slots(session, brand.id, settings)
     args, toast = "", ""
@@ -947,6 +1025,11 @@ async def _schedule_callback(
         args, toast = f"post {prefs.format_slots(keep)}", f"Removed {val[:2]}:{val[2:]}"
     elif what == "gen" and val.isdigit():
         args, toast = f"generate {int(val):02d}:00", f"Generating daily at {int(val):02d}:00"
+    elif what == "exp" and val in prefs.EXPIRE_CHOICES:
+        args = f"expire {val}"
+        toast = "Never expire" if val == prefs.NEVER else f"Expire after {val} days"
+    elif what == "cal" and val in ("on", "off"):
+        args, toast = f"calendar {val}", f"Calendar {val}"
     elif what == "reset":
         args, toast = "reset", "Back to env defaults"
     elif what != "view":
@@ -1072,6 +1155,90 @@ async def _cmd_brand(
     await notifier.send_message(body, html=True)
 
 
+async def _cmd_idea(
+    session: AsyncSession, notifier: TelegramNotifier, brand: Brand, args: str, settings: Settings
+) -> None:
+    """``/idea <text>`` adds an idea; bare ``/idea`` lists the active ones."""
+    if args:
+        await anchors.add(session, brand.id, AnchorKind.IDEA, args)
+        await notifier.send_message(f"💡 Saved — an upcoming post will be about: {args}")
+        return
+    ideas = [(a, n) for a, n in await anchors.live(session, brand.id) if a.kind == "idea"]
+    if not ideas:
+        await notifier.send_message(
+            "No ideas yet. /idea <text>, or send a photo with a caption, and a post will be "
+            "about it."
+        )
+        return
+    lines = [f"💡 {a.text} ({n} left)" for a, n in ideas]
+    await notifier.send_message("Ideas waiting for a post:\n" + "\n".join(lines))
+
+
+async def _cmd_date(
+    session: AsyncSession, notifier: TelegramNotifier, brand: Brand, args: str, settings: Settings
+) -> None:
+    """``/date YYYY-MM-DD <text>`` adds a yearly brand date the calendar asks about."""
+    raw, _, text = args.partition(" ")
+    try:
+        when = date.fromisoformat(raw)
+    except ValueError:
+        await notifier.send_message("Usage: /date 2027-03-02 our 3rd birthday")
+        return
+    if not text.strip():
+        await notifier.send_message("Usage: /date 2027-03-02 our 3rd birthday")
+        return
+    await anchors.add(session, brand.id, AnchorKind.DATE, text.strip(), event_date=when)
+    reply = f"📅 Saved: {text.strip()} on {when:%d %b}, every year. I'll ask a week before."
+    if await prefs.get(session, brand.id, holidays.CALENDAR, "off") != "on":
+        reply += " The calendar is off — turn it on in /schedule."
+    await notifier.send_message(reply)
+
+
+async def _calendar_callback(
+    session: AsyncSession, notifier: TelegramNotifier, brand: Brand, cb: dict, arg: str
+) -> None:
+    """``cal:<1|2|no|never>:<key>:<yyyymmdd>`` — the answer to a calendar ask card."""
+    what, _, rest = arg.partition(":")
+    key, _, ymd = rest.rpartition(":")
+    try:
+        when = datetime.strptime(ymd, "%Y%m%d").date()
+    except ValueError:
+        return
+    if what == "never":
+        await prefs.set(session, brand.id, holidays.NEVER_PREFIX + key, "1")
+        result = "🚫 Won't ask about this again"
+    elif what in ("1", "2"):
+        text = None
+        if key.startswith("h:"):
+            text = holidays.holiday_text(key, when)
+        elif key.removeprefix("d:").isdigit():
+            row = await session.get(Anchor, int(key.removeprefix("d:")))
+            text = row.text if row is not None and row.brand_id == brand.id else None
+        if text is None:
+            await notifier.answer_callback(cb["id"], "Gone")
+            return
+        dup = await session.scalar(
+            select(Anchor.id).where(
+                Anchor.brand_id == brand.id,
+                Anchor.kind == AnchorKind.HOLIDAY,
+                Anchor.text == text,
+                Anchor.event_date == when,
+                Anchor.deleted_at.is_(None),
+            )
+        )
+        if dup is None:
+            await anchors.add(
+                session, brand.id, AnchorKind.HOLIDAY, text, event_date=when, uses_left=int(what)
+            )
+        result = f"✅ {what} post{'s' if what == '2' else ''} coming"
+    elif what == "no":
+        result = "❌ Skipped"
+    else:
+        return
+    await notifier.answer_callback(cb["id"], result)
+    await notifier.edit_control(cb["message"], f"{cb['message'].get('text', '')}\n\n{result}", [])
+
+
 _DRIVE_OFF = "Google Drive is not set up on this server (GOOGLE_SERVICE_ACCOUNT_JSON is blank)."
 
 
@@ -1147,6 +1314,8 @@ _HANDLERS: dict[str, Any] = {
     "/requeue": _cmd_requeue,
     "/pending": _cmd_pending,
     "/stock": _cmd_stock,
+    "/idea": _cmd_idea,
+    "/date": _cmd_date,
     "/drive": _cmd_drive,
     "/sync": _cmd_sync,
     "/schedule": _cmd_schedule,
@@ -1177,6 +1346,7 @@ class _Album:
     saved: int = 0
     dupes: int = 0
     failed: int = 0
+    idea: str = ""
     timer: asyncio.Task[None] | None = None
 
 
@@ -1184,13 +1354,14 @@ class _Album:
 _albums: dict[str, _Album] = {}
 
 
-def _upload_summary(saved: int, dupes: int, failed: int = 0) -> str:
+def _upload_summary(saved: int, dupes: int, failed: int = 0, idea: str = "") -> str:
     parts = [f"Saved {saved} photo{'s' if saved != 1 else ''}"]
     if dupes:
         parts.append(f"{dupes} duplicate{'s' if dupes != 1 else ''} skipped")
     if failed:
         parts.append(f"{failed} failed")
-    return ", ".join(parts)
+    text = ", ".join(parts)
+    return f"{text}\n💡 Idea saved: {idea}" if idea else text
 
 
 async def _download_telegram_file(
@@ -1212,7 +1383,9 @@ async def _flush_album(group: str, notifier: TelegramNotifier, delay: float) -> 
     await asyncio.sleep(delay)
     album = _albums.pop(group, None)
     if album is not None:
-        await notifier.send_message(_upload_summary(album.saved, album.dupes, album.failed))
+        await notifier.send_message(
+            _upload_summary(album.saved, album.dupes, album.failed, album.idea)
+        )
 
 
 async def _handle_upload(
@@ -1232,6 +1405,7 @@ async def _handle_upload(
     group = msg.get("media_group_id")
 
     saved = dupe = failed = 0
+    row: StockImage | None = None
     got = await _download_telegram_file(settings, notifier, file_id)
     if got is None:
         failed = 1
@@ -1243,7 +1417,7 @@ async def _handle_upload(
         dest = stock.unique_path(stock_dir, (Path(name).stem or Path(file_path).stem) + ext)
         dest.write_bytes(content)
         try:
-            row = await stock.register(session, brand, dest, "telegram", file_id)
+            row = await stock.register(session, brand, dest, "telegram", file_id, settings)
         except Exception:  # noqa: BLE001 — an unreadable HEIC must not lose the rest of an album
             logger.exception("Could not import %s", dest)
             dest.unlink(missing_ok=True)
@@ -1251,13 +1425,20 @@ async def _handle_upload(
         await session.commit()
         saved, dupe = int(row is not None), int(row is None and not failed)
 
+    # A caption makes the photo an idea (M12.1); an album carries it on one item.
+    idea = (msg.get("caption") or "").strip()
+    if idea:
+        ref = row.image_ref if row is not None else None
+        await anchors.add(session, brand.id, AnchorKind.IDEA, idea, image_ref=ref)
+
     if not group:
         if failed:
             await notifier.send_message("Failed to import that file.")
         else:
-            await notifier.send_message(_upload_summary(saved, dupe))
+            await notifier.send_message(_upload_summary(saved, dupe, idea=idea))
         return
     album = _albums.setdefault(group, _Album())
+    album.idea = album.idea or idea
     album.saved, album.dupes, album.failed = (
         album.saved + saved,
         album.dupes + dupe,
@@ -1495,9 +1676,19 @@ async def process_callback(
     # ── console buttons (/queue, /stock, /mode): state-changing, so owner-gated ──
     if data.startswith(
         ("con:", "gen:", "pend:", "sch:", "postnow:", "drop:", "unban:", "mode:", "stk:")
+        + ("anc:", "cal:")
     ):
         await _console_callback(session, notifier, brand, cb, settings)
         return
+
+    # ── a tap on an expired card (M12.0) changes nothing ──
+    verb, _, raw = data.partition(":")
+    if verb in _CARD_VERBS and (pid := raw.split(":")[0]).isdigit():
+        old = await review.own_post(session, brand.id, int(pid))
+        if old is not None and old.status == PostStatus.EXPIRED:
+            await notifier.answer_callback(cb["id"], "Expired")
+            await notifier.mark_decided(cb["message"], old)
+            return
 
     # ── Step 1: ❌ / 🤏 tap → show reason picker ─────────────────────────────
     if data.startswith(("reject:", "almost:")):
@@ -1641,10 +1832,14 @@ async def process_callback(
 async def _console_callback(
     session: AsyncSession, notifier: TelegramNotifier, brand: Brand, cb: dict, settings: Settings
 ) -> None:
-    """``con:<cmd>`` / ``postnow:<id>`` / ``drop:<id>`` / ``unban:<ref>`` / ``mode:<…>``."""
+    """``con:<cmd>`` / ``postnow:<id>`` / ``drop:<id>`` / ``unban:<ref>`` / ``mode:<…>`` /
+    ``anc:del:<id>``."""
     action, _, arg = cb.get("data", "").partition(":")
     if action == "stk":  # the browser sends its own messages; never routed into the console card
         await _browse_callback(session, notifier, brand, cb, arg, settings)
+        return
+    if action == "cal":
+        await _calendar_callback(session, notifier, brand, cb, arg)
         return
     notifier = _card_or_chat(notifier, cb, session, brand)
     if action == "sch":
@@ -1688,6 +1883,11 @@ async def _console_callback(
     elif action == "mode" and arg in (prefs.LEARNING, prefs.LIVE):
         await notifier.answer_callback(cb["id"], f"Mode → {arg}")
         await _set_mode(session, notifier, brand, arg)
+    elif action == "anc":
+        what, _, raw = arg.partition(":")
+        ok = what == "del" and raw.isdigit() and await anchors.delete(session, brand.id, int(raw))
+        await notifier.answer_callback(cb["id"], "🗑 Removed" if ok else "Already gone")
+        await _cmd_stock(session, notifier, brand, "", settings)
     elif action == "mode" and arg == "cancel":
         await notifier.answer_callback(cb["id"], "Cancelled")
 

@@ -28,7 +28,7 @@ publishes them on a fixed schedule — learning from every approve/reject.
 
 | Stage | Trigger | Module | Output |
 |-------|---------|--------|--------|
-| 1. Generate | `GENERATION_CRON` (default 9am daily) | `app/pipeline/generate.py` | N `Post` rows, status `suggested` — each starts from a stock image, then a caption written to match it |
+| 1. Generate | `GENERATION_CRON` (default 9am daily) | `app/pipeline/generate.py` | N `Post` rows, status `suggested` — each starts from a stock image, then a caption written to match it; up to half are anchored (M12): the post is about an owner idea or date, on the photo that fits it best |
 | 2. Review | immediately after generation | `app/pipeline/review.py` + `app/notifier/` | each post DM'd with Approve / Keep / Fix / Almost / Reject; `Feedback` row on decision |
 | 3. Queue | on Approve | `app/pipeline/queue.py` | post moves to status `approved`, ordered in queue |
 | 4. Publish | each slot in `POSTING_SLOTS` | `app/pipeline/publish.py` + `app/publishers/` | front-of-queue post → all networks; status `published` |
@@ -37,9 +37,10 @@ publishes them on a fixed schedule — learning from every approve/reject.
 
 ```
 suggested ──approve──▶ approved ──slot reached──▶ publishing ──ok──▶ published
-    │  │                 ▲                              │
-    │  └──keep──▶ kept ──┘ (📤 Publish after all)       └──error──▶ failed
-    └──reject / almost──▶ rejected
+    │  │                 ▲  │                           │
+    │  └──keep──▶ kept ──┘  └──anchor date passed──┐    └──error──▶ failed
+    ├──reject / almost──▶ rejected                 │
+    └──older than expire_days / date passed──▶ expired ◀┘
 ```
 
 Every verdict writes a `Feedback` row (the training signal). `kept` (M9) is a terminal
@@ -48,7 +49,27 @@ through the normal approve transition, so the approval gate keeps one door. `alm
 *decision*, not a status: the post ends `rejected` and a retry is a new `suggested` post
 on the same image (`Post.retry_of`). In **learning mode** (`/mode learning`) ✅ is
 recorded as Keep and publishing is refused at the review/publish doors, not only by
-pausing jobs.
+pausing jobs. `expired` (M12) is terminal and is not a verdict: the daily job expires
+`suggested` posts older than the brand's `expire_days` (default 7, `never` in `/schedule`),
+and a post whose anchor date has passed is expired from the queue with a DM. No `Feedback`
+row is written, its photo returns to the pool, and a tap on its old card answers "Expired".
+
+### Anchors (M12)
+
+An anchor is what a post must be about. `/idea <text>`, or a photo/album sent with a
+caption (tied to that photo), makes an `idea`; `/date YYYY-MM-DD <text>` stores a yearly
+brand `date`; a ✅ on a calendar card makes a `holiday` anchor for one occurrence. The
+calendar is opt-in (`/schedule`): the daily job asks a week before each Israeli holiday
+(`pyluach`, festivals only, Israel rules) and each brand date — `✅ 1 · ✅ 2 · ❌ · 🚫 never`,
+each event once a year. Each batch takes the due anchors (dated ones 3–10 days ahead, then
+ideas, oldest first), at most `ceil(size / 2)`; each gets the photo it came with or the photo
+whose stored vision description the model picks (`stock.pick_for_anchor`); an anchor no
+photo fits waits and the generation DM names it. The caption prompt gets an `<anchor>`
+block (unanchored prompts are unchanged) and the review card a `💡 …` / `🕎 … · Dec 25`
+line. An anchor is spent when `uses_left` of its posts are approved or kept, counted like
+image refs (a rejected post gives it back, a 🔁 retry keeps it). A dated post publishes
+only from 3 days before its date to the date (`SCHEDULE_TZ`). `/stock` lists the anchors
+with a 🗑 each.
 
 ## 3. Architecture
 
@@ -124,7 +145,7 @@ external worker in v1 — the scheduler runs in the app process.
   Setting each carry a NOT NULL `brand_id`; a Telegram chat resolves to its brand
   (`app/brands.py`) and unknown chats are ignored. One bot, one schedule per process until M13.
 - **Post** — `id, brand_id, image_ref, caption_he, caption_en, visual_concept, rationale, status,
-  created_at, decided_at, published_at, queue_position, source_batch_id, retry_of,
+  created_at, decided_at, published_at, queue_position, source_batch_id, retry_of, anchor_id,
   tokens_in, tokens_out, cost_usd` (the last three null when the provider reported no usage or the model has no price). `image_ref` is
   chosen **first** — it points at the selected stock image (a path/key into the owner's
   stock library) — and `caption_he` (primary) / `caption_en` / `visual_concept` are then
@@ -141,10 +162,17 @@ external worker in v1 — the scheduler runs in the app process.
   (🚫 Ban image); the file stays on disk.
 - **StockImage** (`stock_images`, M11) — `brand_id, image_ref` (key), `source`
   (`telegram|drive|manual`), `source_id` (Telegram or Drive file id), `sha256`, `imported_at`,
-  `deleted_at` — provenance of one stock file; index on (`brand_id`, `sha256`) for the
-  duplicate skip. A ban stays a `BannedImage`; used-count and last-used are computed from posts.
+  `deleted_at`, `description`, `described_at` — provenance of one stock file; index on
+  (`brand_id`, `sha256`) for the duplicate skip. `description` (M12) is one vision sentence,
+  written when a Telegram upload is imported and by the nightly `describe-stock` job (≤ 50
+  per run), used to match anchors to photos. A ban stays a `BannedImage`; used-count and last-used are computed from posts.
+- **Anchor** (`anchors`, M12) — `id, brand_id, kind (idea|date|holiday), text, event_date,
+  image_ref, uses_left, created_at, deleted_at` — what a post must be about (§2 Anchors);
+  `Post.anchor_id` links a post to it. Soft-deleted from `/stock`.
 - **Setting** (`settings`) — `brand_id, key, value, updated_at` — runtime preferences the bot can
-  change: `mode` (`live`|`learning`), `generation_cron`, `posting_slots`. A missing row
+  change: `mode` (`live`|`learning`), `generation_cron`, `posting_slots`, `expire_days`
+  (M12: `3`…`never`, default 7), `calendar` (`on`|`off`, default off),
+  `calendar_never:<event>` and `calendar_asked:<event>` (year last asked). A missing row
   falls back to the env default (`app/prefs.py`).
 
 ## 5. Stack

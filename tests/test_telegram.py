@@ -131,7 +131,8 @@ _OWNER_SETTINGS = Settings(
 @pytest.fixture(autouse=True)
 def _stub_llm(monkeypatch: pytest.MonkeyPatch) -> None:
     async def fake_caption(
-        brand: str, image_path: Path, settings: Settings, context: object = None
+        brand: str, image_path: Path, settings: Settings, context: object = None,
+        anchor: object = None,
     ) -> PostSuggestion:
         return PostSuggestion(
             caption_he="כיתוב",
@@ -369,7 +370,7 @@ async def test_set_my_commands_owner_scope(fake_http: type[_FakeHttp]) -> None:
     assert method == "setMyCommands"
     assert body["scope"] == {"type": "chat", "chat_id": str(_OWNER_ID)}
     cmds = [c["command"] for c in body["commands"]]
-    assert cmds == ["console", "status", "generate", "help"]
+    assert cmds == ["console", "status", "generate", "idea", "date", "help"]
     assert all(len(c["description"]) <= 32 for c in body["commands"])
 
 
@@ -531,7 +532,11 @@ async def test_unban_callback_and_long_ref_falls_back_to_text(session: AsyncSess
     await session.commit()
     n = _FakeNotifier()
     await process_message(session, n, _msg(_OWNER_ID, "/stock"), _OWNER_SETTINGS)
-    assert [b["callback_data"] for row in n.keyboards[0] for b in row] == ["stk:p:0", "unban:a.jpg"]
+    assert [b["callback_data"] for row in n.keyboards[0] for b in row] == [
+        "stk:p:0",
+        "con:drive",
+        "unban:a.jpg",
+    ]
     assert f"/stock unban {long_ref}" in n.messages[0]
 
     await process_callback(session, n, _owner_cb("unban:a.jpg"), _OWNER_SETTINGS)
@@ -1148,7 +1153,7 @@ async def test_stock_menu_has_browse_and_home_warns_when_full(
 ) -> None:
     n = _FakeNotifier()
     await process_message(session, n, _msg(_OWNER_ID, "/stock"), uploads["settings"])
-    assert n.keyboards[-1][0] == [{"text": "🖼 Browse", "callback_data": "stk:p:0"}]
+    assert n.keyboards[-1][0][0] == {"text": "🖼 Browse", "callback_data": "stk:p:0"}
     await process_message(session, n, _msg(_OWNER_ID, "/home"), uploads["settings"])
     assert "Stock volume" not in n.messages[-1]
     monkeypatch.setattr(stock, "disk_usage_pct", lambda settings: 83)

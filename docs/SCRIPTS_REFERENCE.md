@@ -33,8 +33,12 @@ curl -s http://127.0.0.1:8002/health        # -> {"status":"ok"}
 ```
 
 Scheduler jobs: `generation` (cron; afterwards each brand with a linked Drive folder is synced,
-logged as `Drive sync brand N: X new of Y listed`), `posting-HHMM` (slots), `trash-purge` (03:30
-daily, empties `stock/.trash/` entries older than 30 days). The home card warns above 80 % stock-volume usage.
+logged as `Drive sync brand N: X new of Y listed`), `posting-HHMM` (slots; each first expires
+queued posts past their anchor date, with a DM), `trash-purge` (03:30 daily, empties
+`stock/.trash/` entries older than 30 days), `describe-stock` (03:45 daily, M12: a vision
+description for up to 50 undescribed photos per brand), `daily` (08:00, M12: expire suggestions
+older than `expire_days` and past-dated posts, one DM each; then, when the calendar is on, one
+ask card per holiday / brand date 7 days ahead). All times in SCHEDULE_TZ. The home card warns above 80 % stock-volume usage.
 
 ## Trigger pipeline stages manually (no waiting for cron)
 
@@ -97,16 +101,22 @@ Pipeline
 /postnow [id]           publish front-of-queue, or a specific APPROVED post (refused in learning mode / on kept)
 /requeue <id>           move a FAILED post back into the queue (typed only — not in the menu)
 Library
-/stock [unban <file>]   unused / used / banned counts; 🖼 Browse button (+ 🔄 Sync Drive once a folder is linked); first 10 banned rows have ♻️ Unban buttons
+/idea [text]            M12: add an idea a coming post will be about; bare /idea lists the ideas waiting
+/date YYYY-MM-DD <text> M12: a yearly brand date; with the calendar on, the bot asks a week before
+/stock [unban <file>]   unused / used / banned counts, "N images · N ideas · N dates" + the Anchors list
+                        (🗑 per anchor, first 10); 🖼 Browse button (+ 🔄 Sync Drive once a folder is linked); first 10 banned rows have ♻️ Unban buttons
 /drive                  the service-account address to share a folder with (as Editor) + the linked folder and last sync
 /drive <link|id>        verify the bot can list the folder, then link it (brands.drive_folder_id); unseen folder -> clear refusal
 /sync                   import the linked folder's new images now (top level only; known Drive id or sha256 skipped)
 Settings
 /schedule               generation cron + slots (SCHEDULE_TZ) with next-run times, plus edit buttons:
-                        ✖ per slot, ＋ Add slot / ⏰ Generate (hour grid 07–22), ↺ Reset — whole hours only
+                        ✖ per slot, ＋ Add slot / ⏰ Generate (hour grid 07–22), ⌛ expire 3 · 7 · 14 · never,
+                        📅 Calendar on/off, ↺ Reset — whole hours only
 /schedule post 12:00,18:00      1–6 HH:MM slots, applied without a restart
 /schedule generate 09:00        daily at, or a raw cron: "0 9 * * 1-5"
-/schedule reset                 back to the env defaults
+/schedule expire 7|never        M12: unreviewed suggestions expire after N days (settings key expire_days, default 7)
+/schedule calendar on|off       M12: holiday + /date ask cards a week ahead (settings key calendar, default off)
+/schedule reset                 back to the env defaults (slots + generation only)
 /mode [learning|live]   bare /mode shows a confirm keyboard; learning: ✅ = 📚 Keep, slots paused, /postnow refused
 /distill                propose a brand-text revision from recent feedback (✅ Apply / ❌ Discard)
 /brand                  show the current brand text (typed only, not in the menu)
@@ -114,12 +124,14 @@ Settings
 (photo DM)              save the compressed photo into the stock library (stock.register: SHA-256 duplicate skip)
 (file DM)               image document = the original, full quality; HEIC/HEIF -> JPEG; >20 MB -> "use Drive"
 (album)                 each file saved on arrival; ONE reply "Saved N photos, M duplicates skipped" after 2 s quiet
+(caption)               M12: a photo/file/album sent with a caption also saves an idea tied to that photo;
+                        a Telegram upload is described (one vision call) on import
 ```
 
 **Slash menu** — registered with `setMyCommands` at startup, scoped to the owner chat
 (`scope: {type: chat, chat_id}`); if Telegram rejects the scoped call it falls back to the
 default scope so the menu never disappears. Labels are one or two plain words (≤ 16 chars). The menu lists only
-`/console`, `/status`, `/generate`, `/help`; everything else is on the console card and typeable. After changing labels, restart so the app re-registers them.
+`/console`, `/status`, `/generate`, `/idea`, `/date`, `/help`; everything else is on the console card and typeable. After changing labels, restart so the app re-registers them.
 
 **Console card** — `_CONSOLE_GRID` + `_CardWriter` in `app/notifier/telegram.py`: a tap on
 the pinned card runs the same handler as the typed command with a notifier whose
@@ -129,7 +141,9 @@ command brings its own buttons (`/mode`, `/queue`, `/stock`) the card shows only
 on an ordinary DM (a `/queue` list) reply with a new message as before. The card is one
 message, so Telegram's 4096-char limit applies; `/stock` and `/queue` already cap their rows.
 
-**Card keyboard** (M9.1): `✅ Approve · 📚 Keep · ✏️ Fix` / `🤏 Almost · ❌ Reject`.
+**Card keyboard** (M9.1): `✅ Approve · 📚 Keep · ✏️ Fix` / `🤏 Almost · ❌ Reject`. An anchored post's
+card starts with its anchor line (`💡 idea` / `🕎 Chanuka / חנוכה · Dec 25`, M12). A tap on an
+expired card toasts "Expired" and changes nothing.
 
 | Callback data | Does |
 |---|---|
@@ -145,7 +159,9 @@ message, so Telegram's 4096-char limit applies; `/stock` and `/queue` already ca
 | `con:sync` | Stock sub-menu 🔄 Sync Drive (only when a folder is linked) = `/sync` |
 | `unban:<ref>` | `/stock` row button; refs over Telegram's 64-byte callback cap show the typed command instead |
 | `con:<cmd>` · `gen:<1\|3\|5>` · `pend:resend` | console card taps (owner-gated); long ones show "⏳ …" in the card first |
-| `sch:view` · `sch:pick:add\|gen` · `sch:add:<H>` · `sch:del:<HHMM>` · `sch:gen:<H>` · `sch:reset` | `/schedule` edit buttons; each replays through `_cmd_schedule` (owner-gated) |
+| `sch:view` · `sch:pick:add\|gen` · `sch:add:<H>` · `sch:del:<HHMM>` · `sch:gen:<H>` · `sch:exp:<3\|7\|14\|never>` · `sch:cal:on\|off` · `sch:reset` | `/schedule` edit buttons; each replays through `_cmd_schedule` (owner-gated) |
+| `anc:del:<id>` | M12: `/stock` 🗑 on an anchor (soft delete, `deleted_at`), then the list redraws |
+| `cal:<1\|2\|no\|never>:<key>:<yyyymmdd>` | M12: calendar ask card. ✅ 1/2 adds a `holiday` anchor (`uses_left` 1/2) once; ❌ skips; 🚫 stores `calendar_never:<key>`. `<key>` = `h:<pyluach name>` or `d:<anchor id>` |
 | `mode:learning` / `mode:live` | `/mode` confirm keyboard (owner-gated; `mode:cancel` still toasts for old cards) |
 | `distill:apply\|discard:<token>` | `/distill` proposal (owner-gated) |
 
@@ -153,7 +169,7 @@ Rejecting a post (❌) offers one-tap reason chips (voice/hebrew/image/boring/sk
 stored on `Feedback.reason`, the learning-loop signal — plus **🚫 Ban image**, which also
 retires the photo from future batches (`banned_images` table; the file stays on disk so
 `/media` keeps serving). Images used by approved/kept/published posts are never recycled;
-a short batch DMs a low-stock warning.
+a short batch DMs a low-stock warning, which also names any due idea no photo fits (M12).
 
 **✏️ Fix** (M8.2) sits next to Approve/Reject (and on approved cards). Tap → the bot
 asks you to *reply* with the corrected Hebrew caption (prefix `en:` to fix the English

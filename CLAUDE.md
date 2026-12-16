@@ -13,8 +13,10 @@ publisher, learning loop v1, bot console v2 (Keep/Almost/Retry verdicts, `/mode`
 `/schedule`, slash menu + HTML) and the tenant seam (M10: `brands` table, `brand_id`
 everywhere, brand text in the DB with `brand.md` as seed, cost per post) and media v2 (M11:
 Telegram files + albums, `/stock` thumbnail browser, Google Drive folder sync with
-posted/banned write-back, `stock_images` provenance) — M0–M11. Next (2026-10-14 order):
-anchors → beta onboarding → IG DM assistant → analytics → limits; carousels as filler — `docs/ROADMAP.md`. Instagram-only until a brand asks otherwise.
+posted/banned write-back, `stock_images` provenance) and anchors (M12: `/idea`, captioned
+photos and an opt-in holiday/`/date` calendar steer posts; photo descriptions pick the photo;
+dated queue windows; unreviewed suggestions expire) — M0–M12. Next (2026-10-14 order):
+beta onboarding → IG DM assistant → analytics → limits; carousels as filler — `docs/ROADMAP.md`. Instagram-only until a brand asks otherwise.
 
 ## Docs layout
 

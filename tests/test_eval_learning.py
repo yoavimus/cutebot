@@ -21,7 +21,8 @@ async def _run(
     seen: list[LearningContext | None] = []
 
     async def fake_caption(
-        brand: str, image: Path, settings: Settings, context: LearningContext | None = None
+        brand: str, image: Path, settings: Settings, context: LearningContext | None = None,
+        anchor: str | None = None,
     ) -> PostSuggestion:
         seen.append(context)
         return PostSuggestion(caption_he="ה", caption_en="e", visual_concept="v")

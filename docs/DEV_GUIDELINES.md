@@ -79,6 +79,16 @@ double-post. Only `ok` → `published`; failure → `failed` (re-queueable later
 - **`send_message(text, *, html, keyboard)`** — notifier fakes in tests must accept the
   kwargs (and `.scheduler`) or console paths die with a `TypeError` that looks unrelated.
 
+## Anchors (M12) lessons
+
+- **Tests must stub every paid call, not trust "no key".** The local `.env` holds a real
+  `ANTHROPIC_API_KEY`, and `Settings()` in tests reads it. `tests/conftest.py` stubs
+  `llm.describe_image` / `llm.pick_image` for every test; a new LLM entry point gets the same.
+- **A relationship read outside a query must be eager.** `Post.anchor` is `lazy="joined"`: the
+  card and the retry prompt read it after the query, where an async lazy load raises
+  `MissingGreenlet`.
+- **Dates the owner sees are `SCHEDULE_TZ` dates** (`queue.today_local()`), never UTC.
+
 ## Hebrew quality gate
 
 The LLM must produce **native-quality Hebrew** — written in Hebrew, not translated from English.

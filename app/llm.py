@@ -18,7 +18,7 @@ from pydantic import ValidationError
 
 from app.config import Settings
 from app.learning import LearningContext, render
-from app.schemas import BrandProposal, PostSuggestion
+from app.schemas import BrandProposal, PhotoDescription, PhotoPick, PostSuggestion
 from app.stock import load_image_b64
 
 logger = logging.getLogger(__name__)
@@ -40,7 +40,7 @@ Here are the brand guidelines (the source of truth for voice, rules, and themes)
 <brand_guidelines>
 {brand}
 </brand_guidelines>
-{learning}
+{learning}{anchor}
 The attached image is the post's visual. Write a caption grounded in what you actually see in
 the image — never invent a different scene. Write the caption in native-quality Hebrew (the
 primary language; this is a hard quality gate, not a translation) and in English, both in the
@@ -57,9 +57,22 @@ Return a JSON object of this exact shape:
 """
 
 
-def _user_prompt(brand: str, context: LearningContext | None) -> str:
+_ANCHOR_BLOCK = """
+<anchor>
+This post must be about: {subject}. Connect it honestly to what the photo shows; if they
+don't fit, say so in rationale.
+</anchor>
+"""
+
+
+def _user_prompt(brand: str, context: LearningContext | None, anchor: str | None = None) -> str:
+    """``anchor`` (M12) is the post's subject; None renders exactly the unanchored prompt."""
     block = render(context)
-    return _USER_TEMPLATE.format(brand=brand, learning=f"\n{block}\n" if block else "")
+    return _USER_TEMPLATE.format(
+        brand=brand,
+        learning=f"\n{block}\n" if block else "",
+        anchor=_ANCHOR_BLOCK.format(subject=anchor) if anchor else "",
+    )
 
 
 def _provider_key(s: Settings) -> str | None:
@@ -173,11 +186,13 @@ async def caption_image(
     image_path: Path,
     settings: Settings,
     context: LearningContext | None = None,
+    anchor: str | None = None,
 ) -> PostSuggestion:
     """Caption ``image_path`` (vision) in the brand's voice. One call per image.
 
     ``context`` (M8) adds the owner's approved posts / reject hints / recent posts to the
-    prompt; ``None`` or empty renders exactly the pre-M8 prompt.
+    prompt; ``None`` or empty renders exactly the pre-M8 prompt. ``anchor`` (M12) is what
+    the post must be about.
     """
     if not _has_provider_key(settings):
         logger.warning("No LLM provider key configured — returning a stub suggestion.")
@@ -189,7 +204,7 @@ async def caption_image(
         {
             "role": "user",
             "content": [
-                {"type": "text", "text": _user_prompt(brand, context)},
+                {"type": "text", "text": _user_prompt(brand, context, anchor)},
                 {"type": "image_url", "image_url": {"url": f"data:{mime_type};base64,{b64}"}},
             ],
         },
@@ -251,3 +266,73 @@ async def distill_brand(brand: str, evidence: str, settings: Settings) -> BrandP
     except (json.JSONDecodeError, ValidationError) as exc:
         logger.error("LLM returned invalid distillation: %.200s", content)
         raise CaptionError(str(exc)) from exc
+
+
+_DESCRIBE_PROMPT = """\
+Describe this photo in one plain English sentence for a photo library: what it shows, the
+main objects, colours and setting. No opinions, no marketing.
+
+Return ONLY a JSON object: {"description": "..."}
+"""
+
+
+async def describe_image(image_path: Path, settings: Settings) -> str:
+    """One vision call → one sentence about the photo (M12.2). Stub without a key."""
+    if not _has_provider_key(settings):
+        return f"[stub] {image_path.name}"
+    mime_type, b64 = load_image_b64(image_path)
+    response = await _complete(
+        [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": _DESCRIBE_PROMPT},
+                    {"type": "image_url", "image_url": {"url": f"data:{mime_type};base64,{b64}"}},
+                ],
+            }
+        ],
+        settings,
+    )
+    content = _strip_fences(response["choices"][0]["message"]["content"])
+    try:
+        data = _unwrap_json_envelope(json.loads(content))
+        return PhotoDescription.model_validate(data).description
+    except (json.JSONDecodeError, ValidationError) as exc:
+        raise CaptionError(str(exc)) from exc
+
+
+_PICK_PROMPT = """\
+A social-media post must be about: {subject}
+
+These are the unused photos in the library, one per line as "id: description":
+{photos}
+
+Return the id of the photo that fits the subject best, or null if none fits honestly.
+Return ONLY a JSON object: {{"image_ref": "<id>"}} or {{"image_ref": null}}
+"""
+
+
+async def pick_image(subject: str, photos: list[tuple[str, str]], settings: Settings) -> str | None:
+    """One text call: which of ``photos`` (ref, description) fits ``subject`` (M12.2).
+
+    Returns a ref from ``photos`` or None; an answer outside the list counts as None.
+    Stub without a key: the first photo, so offline runs still exercise anchored posts.
+    """
+    if not photos:
+        return None
+    if not _has_provider_key(settings):
+        return photos[0][0]
+    listing = "\n".join(f"{ref}: {desc}" for ref, desc in photos)
+    response = await _complete(
+        [
+            {"role": "system", "content": _SYSTEM_PROMPT},
+            {"role": "user", "content": _PICK_PROMPT.format(subject=subject, photos=listing)},
+        ],
+        settings,
+    )
+    content = _strip_fences(response["choices"][0]["message"]["content"])
+    try:
+        ref = PhotoPick.model_validate(_unwrap_json_envelope(json.loads(content))).image_ref
+    except (json.JSONDecodeError, ValidationError) as exc:
+        raise CaptionError(str(exc)) from exc
+    return ref if ref in dict(photos) else None

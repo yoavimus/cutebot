@@ -47,7 +47,9 @@ class _Notifier:
 
 @pytest.fixture(autouse=True)
 def _stubs(monkeypatch: pytest.MonkeyPatch) -> None:
-    async def caption(brand: str, image: Path, s: Settings, ctx: object = None) -> PostSuggestion:
+    async def caption(
+        brand: str, image: Path, s: Settings, ctx: object = None, anchor: object = None
+    ) -> PostSuggestion:
         return PostSuggestion(caption_he="ה", caption_en="e", visual_concept="v", rationale="r")
 
     async def select_images(

@@ -6,10 +6,14 @@ Every DB starts with brand 1 (the default tenant), owned by chat ``OWNER_CHAT``.
 from __future__ import annotations
 
 from collections.abc import AsyncIterator
+from pathlib import Path
 
+import pytest
 import pytest_asyncio
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app import llm
+from app.config import Settings
 from app.db import Base, make_engine, make_sessionmaker
 from app.models import Brand
 
@@ -27,3 +31,17 @@ async def session() -> AsyncIterator[AsyncSession]:
         await s.commit()
         yield s
     await engine.dispose()
+
+
+@pytest.fixture(autouse=True)
+def _offline_photo_calls(monkeypatch: pytest.MonkeyPatch) -> None:
+    """M12.2 photo calls never reach a provider, even with a key in the local .env."""
+
+    async def describe(path: Path, settings: Settings) -> str:
+        return f"desc {path.name}"
+
+    async def pick(subject: str, photos: list[tuple[str, str]], settings: Settings) -> str | None:
+        return photos[0][0] if photos else None
+
+    monkeypatch.setattr(llm, "describe_image", describe)
+    monkeypatch.setattr(llm, "pick_image", pick)

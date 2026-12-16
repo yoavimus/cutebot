@@ -21,6 +21,11 @@ logger = logging.getLogger(__name__)
 MODE = "mode"
 GENERATION_CRON = "generation_cron"
 POSTING_SLOTS = "posting_slots"
+EXPIRE_DAYS = "expire_days"
+
+EXPIRE_DEFAULT = 7
+EXPIRE_CHOICES = ("3", "7", "14", "never")
+NEVER = "never"
 
 LIVE = "live"
 LEARNING = "learning"
@@ -89,6 +94,18 @@ async def posting_slots(
     except ValueError:
         logger.error("Stored posting_slots %r is invalid — using env default.", stored)
         return settings.posting_slots_list
+
+
+async def expire_days(session: AsyncSession, brand_id: int) -> int | None:
+    """Days before an unreviewed suggestion expires; None = never. Bad value → the default."""
+    stored = await get(session, brand_id, EXPIRE_DAYS)
+    if stored == NEVER:
+        return None
+    if stored is not None and stored.isdigit() and int(stored) > 0:
+        return int(stored)
+    if stored is not None:
+        logger.error("Stored expire_days %r is invalid — using %d.", stored, EXPIRE_DEFAULT)
+    return EXPIRE_DEFAULT
 
 
 def parse_slots(raw: str) -> list[tuple[int, int]]:
