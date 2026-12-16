@@ -34,6 +34,11 @@ class Settings(BaseSettings):
     llm_num_retries: int = 2
     llm_max_tokens: int = 4000
 
+    # Mini app desktop login (M13): signs the session cookie the Login Widget sets.
+    # Required in production (check_prod_config); `python -c "import secrets;
+    # print(secrets.token_hex(32))"` makes one.
+    app_cookie_secret: str = ""
+
     # Telegram review channel
     telegram_bot_token: str = ""
     telegram_chat_id: str = ""

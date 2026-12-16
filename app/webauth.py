@@ -4,7 +4,8 @@ Two proofs, both HMAC-SHA256 over the same "data-check string" (the received fie
 ``hash``, sorted, one ``key=value`` per line), with different keys:
 
 - Mini App ``initData``: key = HMAC_SHA256(key="WebAppData", msg=bot_token).
-- Login Widget payload (desktop): key = SHA256(bot_token).
+- Login Widget payload (desktop): key = SHA256(bot_token). A valid one earns a 30-day
+  session cookie, HMAC-signed with ``APP_COOKIE_SECRET``.
 
 Both carry ``auth_date``; anything older than ``MAX_AGE`` is refused. A blank bot token
 refuses everything: an empty HMAC key would let anyone sign.
@@ -61,3 +62,29 @@ def login_widget_user(
     if not _check(fields, hashlib.sha256(bot_token.encode()).digest(), now):
         return None
     return int(fields["id"]) if fields.get("id", "").isdigit() else None
+
+
+SESSION_DAYS = 30
+COOKIE = "cutebot_session"
+
+
+def _sig(payload: str, secret: str) -> str:
+    return hmac.new(secret.encode(), payload.encode(), hashlib.sha256).hexdigest()
+
+
+def sign_session(user_id: int, secret: str, now: float | None = None) -> str:
+    """``<user id>.<expiry epoch>.<hmac>`` — the desktop session cookie's value."""
+    expires = int(now if now is not None else time.time()) + SESSION_DAYS * 86400
+    payload = f"{user_id}.{expires}"
+    return f"{payload}.{_sig(payload, secret)}"
+
+
+def session_user(cookie: str, secret: str, now: float | None = None) -> int | None:
+    """The user id of a valid, unexpired session cookie; else None (blank secret: never)."""
+    uid, _, rest = cookie.partition(".")
+    expires, _, sig = rest.partition(".")
+    if not secret or not (uid.isdigit() and expires.isdigit()):
+        return None
+    if not hmac.compare_digest(_sig(f"{uid}.{expires}", secret), sig):
+        return None
+    return int(uid) if int(expires) > (now if now is not None else time.time()) else None

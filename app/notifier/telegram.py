@@ -1901,6 +1901,24 @@ async def _set_webhook() -> None:
     logger.info("setWebhook -> %s", resp.json())
 
 
+_bot_username: str | None = None
+
+
+async def bot_username(settings: Settings) -> str | None:
+    """The bot's @username (``getMe``, asked once per process), for the Login Widget."""
+    global _bot_username
+    if _bot_username is None and settings.telegram_bot_token:
+        try:
+            async with httpx.AsyncClient(timeout=15) as client:
+                resp = await client.get(
+                    _API.format(token=settings.telegram_bot_token, method="getMe")
+                )
+            _bot_username = (resp.json().get("result") or {}).get("username")
+        except Exception as exc:  # noqa: BLE001 — the login page then says so
+            logger.warning("getMe failed: %s", exc)
+    return _bot_username
+
+
 async def set_menu_button(settings: Settings) -> None:
     """Point the bot's default menu button at the mini app (M13). Never blocks startup."""
     button = {

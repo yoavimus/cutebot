@@ -69,8 +69,21 @@ textarea { min-height: 140px; }
   border-radius: 16px 16px 0 0; padding: 12px 14px 20px; }
 .sheet img.big { width: 100%; max-height: 60vh; object-fit: contain; border-radius: 10px; background: var(--bg2); }
 .sheet > button:last-child { width: 100%; margin-top: 10px; }
+textarea.brandtext { min-height: 50vh; font-size: 14px; }
+pre.diff { font: 12px/1.5 ui-monospace, monospace; white-space: pre-wrap; background: var(--bg2);
+  border-radius: 10px; padding: 8px; max-height: 50vh; overflow: auto; }
+pre.diff .add { background: rgba(40,170,80,.18); }
+pre.diff .del { background: rgba(220,60,60,.18); }
+pre.diff .hunk { color: var(--hint); }
+.field { display: flex; flex-direction: column; gap: 4px; margin: 12px 0 0; }
+.field.check { flex-direction: row; align-items: center; gap: 8px; }
+.field.check input { width: auto; }
+.stats { display: grid; grid-template-columns: repeat(2, 1fr); gap: 10px; }
+.stats div { display: flex; flex-direction: column; }
+.stats b { font-size: 20px; }
 @media (min-width: 900px) {
   main.wide { max-width: 1100px; }
+  .cols { display: grid; grid-template-columns: 3fr 2fr; gap: 20px; align-items: start; }
   main.wide .grid { grid-template-columns: repeat(6, 1fr); }
   .modal { align-items: center; }
   .sheet { border-radius: 16px; }

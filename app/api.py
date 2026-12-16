@@ -8,22 +8,42 @@ logic lives in the modules the chat console already calls.
 from __future__ import annotations
 
 import datetime as dt
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal
 from zoneinfo import ZoneInfo
 
-from fastapi import APIRouter, Depends, File, Header, HTTPException, UploadFile
+from fastapi import (
+    APIRouter,
+    Cookie,
+    Depends,
+    File,
+    Header,
+    HTTPException,
+    Request,
+    UploadFile,
+)
 from fastapi.responses import Response
 from pydantic import BaseModel
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app import anchors, brands, drive, holidays, prefs, stock, webauth
+from app import anchors, brands, distill, drive, holidays, prefs, stock, webauth
+from app import scheduler as sched
 from app.config import get_settings
 from app.db import get_session
 from app.llm import CaptionError
-from app.models import Anchor, AnchorKind, Brand, Post, PostStatus, StockImage
+from app.models import (
+    Anchor,
+    AnchorKind,
+    Brand,
+    Decision,
+    Feedback,
+    Post,
+    PostStatus,
+    StockImage,
+)
+from app.notifier.telegram import bot_username
 from app.pipeline import publish, queue, review
 from app.schemas import BAN_REASON, REJECT_REASONS
 
@@ -33,16 +53,55 @@ router = APIRouter(prefix="/api")
 async def owner(
     session: AsyncSession = Depends(get_session),
     authorization: str | None = Header(default=None),
+    session_cookie: str | None = Cookie(default=None, alias=webauth.COOKIE),
 ) -> Brand:
-    """The caller's brand, or 401. ``Authorization: tma <initData>``."""
+    """The caller's brand, or 401: ``Authorization: tma <initData>`` inside Telegram, or the
+    desktop session cookie ``POST /api/login`` set."""
+    settings = get_settings()
     user_id = None
     scheme, _, data = (authorization or "").partition(" ")
     if scheme.lower() == "tma":
-        user_id = webauth.init_data_user(data, get_settings().telegram_bot_token)
+        user_id = webauth.init_data_user(data, settings.telegram_bot_token)
+    elif session_cookie:
+        user_id = webauth.session_user(session_cookie, settings.app_cookie_secret)
     brand = await brands.by_chat_id(session, user_id) if user_id is not None else None
     if brand is None:
         raise HTTPException(status_code=401, detail="unauthorized")
     return brand
+
+
+@router.get("/login")
+async def login_config() -> dict[str, Any]:
+    """What the desktop login page needs: the bot's username for the Login Widget."""
+    return {"bot": await bot_username(get_settings())}
+
+
+@router.post("/login")
+async def login(
+    payload: dict[str, Any], response: Response, session: AsyncSession = Depends(get_session)
+) -> dict[str, Any]:
+    """Telegram Login Widget payload → a 30-day session cookie for the brand's owner."""
+    settings = get_settings()
+    user_id = webauth.login_widget_user(payload, settings.telegram_bot_token)
+    brand = await brands.by_chat_id(session, user_id) if user_id is not None else None
+    if user_id is None or brand is None or not settings.app_cookie_secret:
+        raise HTTPException(status_code=401, detail="unauthorized")
+    response.set_cookie(
+        webauth.COOKIE,
+        webauth.sign_session(user_id, settings.app_cookie_secret),
+        max_age=webauth.SESSION_DAYS * 86400,
+        httponly=True,
+        secure=True,
+        samesite="lax",
+        path="/",
+    )
+    return {"brand": brand.name}
+
+
+@router.post("/logout")
+async def logout(response: Response) -> dict[str, Any]:
+    response.delete_cookie(webauth.COOKIE, path="/", secure=True, httponly=True, samesite="lax")
+    return {"ok": True}
 
 
 def item(post: Post) -> dict[str, Any]:
@@ -193,9 +252,7 @@ async def calendar(
     posts = await queue.approved(session, brand.id)
     slots = await prefs.posting_slots(session, brand.id, settings)
     when = {} if learning else queue.project(posts, slots, now, HORIZON_DAYS)
-    queued = [
-        {**item(p), "slot": when[p.id].isoformat() if p.id in when else None} for p in posts
-    ]
+    queued = [{**item(p), "slot": when[p.id].isoformat() if p.id in when else None} for p in posts]
 
     days = [now.date() + timedelta(days=d) for d in range(HORIZON_DAYS)]
     held = await session.scalars(  # spent ones too: the date is still on the calendar
@@ -470,3 +527,180 @@ async def anchor_delete(
     if not await anchors.delete(session, brand.id, anchor_id):
         raise HTTPException(status_code=404, detail="anchor not found")
     return {"deleted": anchor_id}
+
+
+# ─────────────────────────────── Brand (CUT-92) ───────────────────────────────
+
+
+@router.get("/brand")
+async def brand_get(brand: Brand = Depends(owner)) -> dict[str, Any]:
+    return {"text": brands.text(brand), "has_prev": brand.brand_text_prev is not None}
+
+
+class BrandText(BaseModel):
+    text: str
+
+
+@router.put("/brand")
+async def brand_put(
+    body: BrandText, brand: Brand = Depends(owner), session: AsyncSession = Depends(get_session)
+) -> dict[str, Any]:
+    if not body.text.strip():
+        raise HTTPException(status_code=422, detail="empty brand text")
+    if body.text != brand.brand_text:
+        await brands.set_text(session, brand, body.text)
+    return {"text": brand.brand_text, "has_prev": brand.brand_text_prev is not None}
+
+
+@router.post("/brand/distill")
+async def brand_distill(
+    brand: Brand = Depends(owner), session: AsyncSession = Depends(get_session)
+) -> dict[str, Any]:
+    """``/distill``'s proposal (one paid call). Nothing is written until ``…/apply``."""
+    try:
+        result = await distill.propose(session, get_settings(), brand)
+    except CaptionError as exc:
+        raise HTTPException(status_code=502, detail=f"distill failed: {exc}") from exc
+    if isinstance(result, str):
+        return {"message": result}
+    return {
+        "token": result.token,
+        "proposal": result.new,
+        "diff": result.diff,
+        "rationale": result.rationale,
+    }
+
+
+@router.post("/brand/distill/{token}/{action}")
+async def brand_distill_answer(
+    token: str,
+    action: Literal["apply", "discard"],
+    brand: Brand = Depends(owner),
+    session: AsyncSession = Depends(get_session),
+) -> dict[str, Any]:
+    if action == "discard":
+        return {"message": distill.discard(token), "text": brands.text(brand)}
+    return {"message": await distill.apply(session, brand, token), "text": brands.text(brand)}
+
+
+async def _settings_view(session: AsyncSession, brand: Brand) -> dict[str, Any]:
+    settings = get_settings()
+    expire = await prefs.expire_days(session, brand.id)
+    return {
+        "post_times": prefs.format_slots(await prefs.posting_slots(session, brand.id, settings)),
+        "generate": await prefs.generation_cron(session, brand.id, settings),
+        "expire": prefs.NEVER if expire is None else str(expire),
+        "calendar": await prefs.get(session, brand.id, holidays.CALENDAR, "off") == "on",
+        "mode": await prefs.mode(session, brand.id),
+        "tz": settings.schedule_tz,
+        "publishing_live": settings.publishing_live,
+    }
+
+
+@router.get("/settings")
+async def settings_get(
+    brand: Brand = Depends(owner), session: AsyncSession = Depends(get_session)
+) -> dict[str, Any]:
+    return await _settings_view(session, brand)
+
+
+class SettingsIn(BaseModel):
+    """Any subset; each field goes through the validator ``/schedule`` / ``/mode`` uses."""
+
+    post_times: str | None = None
+    generate: str | None = None
+    expire: str | None = None
+    calendar: bool | None = None
+    mode: Literal["live", "learning"] | None = None
+
+
+@router.put("/settings")
+async def settings_put(
+    body: SettingsIn,
+    request: Request,
+    brand: Brand = Depends(owner),
+    session: AsyncSession = Depends(get_session),
+) -> dict[str, Any]:
+    settings = get_settings()
+    scheduler = getattr(request.app.state, "scheduler", None)
+    try:  # validate everything before writing anything
+        slots = prefs.parse_slots(body.post_times) if body.post_times is not None else None
+        cron = prefs.parse_generation(body.generate) if body.generate is not None else None
+        expire = prefs.parse_expire(body.expire) if body.expire is not None else None
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    if body.mode is not None and body.mode != await prefs.mode(session, brand.id):
+        await sched.set_mode(session, scheduler, brand.id, body.mode)
+    if slots is not None:
+        await sched.set_slots(session, scheduler, brand.id, slots, settings)
+    if cron is not None:
+        await sched.set_generation(session, scheduler, brand.id, cron, settings)
+    if expire is not None:
+        await prefs.set(session, brand.id, prefs.EXPIRE_DAYS, expire)
+    if body.calendar is not None:
+        await prefs.set(session, brand.id, holidays.CALENDAR, "on" if body.calendar else "off")
+    return await _settings_view(session, brand)
+
+
+INSIGHT_DAYS = 30
+_REASON_LABELS = {**REJECT_REASONS, BAN_REASON: "🚫 Ban image"}
+
+
+@router.get("/insight")
+async def insight(
+    brand: Brand = Depends(owner), session: AsyncSession = Depends(get_session)
+) -> dict[str, Any]:
+    """Cost this and last month, verdict rates and the top reasons over 30 days."""
+    now = datetime.now(ZoneInfo(get_settings().schedule_tz))
+    this_month = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    last_month = (this_month - timedelta(days=1)).replace(day=1)
+
+    async def cost(start: datetime, end: datetime) -> float:
+        # ponytail: posts only — a batch's cost_usd is the sum of its posts, adding both
+        # would count every caption twice.
+        total = await session.scalar(
+            select(func.sum(Post.cost_usd)).where(
+                Post.brand_id == brand.id,
+                Post.created_at >= start.astimezone(UTC),
+                Post.created_at < end.astimezone(UTC),
+            )
+        )
+        return round(float(total or 0), 2)
+
+    since = (now - timedelta(days=INSIGHT_DAYS)).astimezone(UTC)
+    rows = await session.execute(
+        select(Feedback.decision, Post.status, func.count(func.distinct(Feedback.post_id)))
+        .join(Post, Post.id == Feedback.post_id)
+        .where(Feedback.brand_id == brand.id, Feedback.created_at >= since)
+        .group_by(Feedback.decision, Post.status)
+    )
+    counts = {"approve": 0, "keep": 0, "reject": 0, "almost": 0}
+    for decision, status, n in rows.tuples():
+        if decision == Decision.APPROVE:
+            counts["keep" if status == PostStatus.KEPT else "approve"] += n
+        else:
+            counts[str(decision)] += n
+    total = sum(counts.values())
+    reasons = await session.execute(
+        select(Feedback.reason, func.count())
+        .where(
+            Feedback.brand_id == brand.id,
+            Feedback.created_at >= since,
+            Feedback.decision.in_((Decision.REJECT, Decision.ALMOST)),
+            Feedback.reason.is_not(None),
+        )
+        .group_by(Feedback.reason)
+        .order_by(func.count().desc(), Feedback.reason)
+        .limit(3)
+    )
+    return {
+        "cost_this_month": await cost(this_month, now + timedelta(seconds=1)),
+        "cost_last_month": await cost(last_month, this_month),
+        "days": INSIGHT_DAYS,
+        "counts": counts,
+        "rates": {k: round(v / total, 2) if total else 0 for k, v in counts.items()},
+        "top_reasons": [
+            {"reason": r, "label": _REASON_LABELS.get(r or "", r), "n": n}
+            for r, n in reasons.tuples()
+        ],
+    }

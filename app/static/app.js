@@ -370,13 +370,101 @@ async function renderLibrary() {
       h("div", { class: "hint" }, "בלי תאריך — רעיון שיופיע בפוסט הבא. עם תאריך — אירוע שנתי שהיומן ישאל עליו."))));
 }
 
+// ─────────────────────────────── Brand ───────────────────────────────
+
+function diffView(diff) {
+  return h("pre", { class: "diff", dir: "auto" }, diff.split("\n").filter((l) => !l.startsWith("---") && !l.startsWith("+++")).map((l) =>
+    h("div", { class: l.startsWith("+") ? "add" : l.startsWith("-") ? "del" : l.startsWith("@@") ? "hunk" : "" }, l || " ")));
+}
+
+async function renderBrand() {
+  const [b, st, ins] = await Promise.all([api("/api/brand"), api("/api/settings"), api("/api/insight")]);
+
+  // Brand text + distill
+  const area = h("textarea", { class: "brandtext", dir: "auto" });
+  area.value = b.text;
+  const proposalBox = h("div");
+  const save = h("button", { class: "primary", onclick: (e) => act(e.target, async () => {
+    await api("/api/brand", { method: "PUT", body: { text: area.value } }); toast("✅ נשמר");
+  }) }, "שמור");
+  const distillBtn = h("button", { onclick: (e) => act(e.target, async () => {
+    if (!(await confirmBox("להציע עדכון לטקסט המותג לפי המשוב האחרון? (קריאה בתשלום למודל)"))) return;
+    e.target.textContent = "⏳ חושב…";
+    const r = await api("/api/brand/distill", { method: "POST" });
+    e.target.textContent = "✨ הצע עדכון (distill)";
+    if (r.message) return toast(r.message);
+    const answer = (action) => (ev) => act(ev.target, async () => {
+      const a = await api(`/api/brand/distill/${r.token}/${action}`, { method: "POST" });
+      toast(a.message); area.value = a.text; proposalBox.replaceChildren();
+    });
+    proposalBox.replaceChildren(h("div", { class: "card" }, h("div", { class: "body" },
+      h("p", { dir: "ltr" }, r.rationale), diffView(r.diff),
+      h("div", { class: "row chips" },
+        h("button", { class: "primary", onclick: answer("apply") }, "✅ קבל"),
+        h("button", { onclick: answer("discard") }, "❌ בטל")))));
+  }) }, "✨ הצע עדכון (distill)");
+
+  // Settings
+  const times = h("input", { type: "text", dir: "ltr", value: st.post_times });
+  const gen = h("input", { type: "text", dir: "ltr", value: st.generate.match(/^(\d+) (\d+) \* \* \*$/) ? (() => { const m = st.generate.split(" "); return `${m[1].padStart(2, "0")}:${m[0].padStart(2, "0")}`; })() : st.generate });
+  const expire = h("select", {}, ["3", "7", "14", "never"].map((v) => h("option", { value: v, selected: v === st.expire }, v === "never" ? "אף פעם" : `${v} ימים`)));
+  const cal = h("input", { type: "checkbox", checked: st.calendar });
+  const field = (label, input, hint) => h("label", { class: "field" }, h("span", {}, label), input, hint ? h("span", { class: "hint" }, hint) : null);
+  const saveSettings = h("button", { class: "primary", onclick: (e) => act(e.target, async () => {
+    await api("/api/settings", { method: "PUT", body: { post_times: times.value, generate: gen.value, expire: expire.value, calendar: cal.checked } });
+    toast("✅ ההגדרות נשמרו");
+  }) }, "שמור הגדרות");
+  const live = st.mode === "live";
+  const modeBtn = h("button", { class: live ? "" : "primary", onclick: (e) => act(e.target, async () => {
+    const want = live ? "learning" : "live";
+    const q = want === "live" ? "לעבור למצב חי? ✅ יפרסם לאינסטגרם בזמנים שנקבעו." : "לעבור למצב למידה? שום דבר לא יתפרסם.";
+    if (!(await confirmBox(q))) return;
+    await api("/api/settings", { method: "PUT", body: { mode: want } });
+    toast(want === "live" ? "🚀 מצב חי" : "🎓 מצב למידה"); go("brand");
+  }) }, live ? "🎓 עבור למצב למידה" : "🚀 עבור למצב חי");
+
+  // Insight
+  const pct = (k) => `${Math.round(ins.rates[k] * 100)}%`;
+  const stats = h("div", { class: "stats" },
+    h("div", {}, h("b", {}, `$${ins.cost_this_month.toFixed(2)}`), h("span", { class: "hint" }, "החודש")),
+    h("div", {}, h("b", {}, `$${ins.cost_last_month.toFixed(2)}`), h("span", { class: "hint" }, "חודש שעבר")),
+    h("div", {}, h("b", {}, pct("approve")), h("span", { class: "hint" }, `✅ אושרו (${ins.counts.approve})`)),
+    h("div", {}, h("b", {}, pct("keep")), h("span", { class: "hint" }, `📚 נשמרו (${ins.counts.keep})`)),
+    h("div", {}, h("b", {}, pct("almost")), h("span", { class: "hint" }, `🤏 כמעט (${ins.counts.almost})`)),
+    h("div", {}, h("b", {}, pct("reject")), h("span", { class: "hint" }, `❌ נדחו (${ins.counts.reject})`)));
+
+  show(
+    h("div", { class: "cols" },
+      h("section", {},
+        h("h2", {}, "✍️ טקסט המותג"),
+        h("div", { class: "card" }, h("div", { class: "body" }, area, h("div", { class: "row chips" }, save, distillBtn))),
+        proposalBox),
+      h("section", {},
+        h("h2", {}, "⚙️ הגדרות"),
+        h("div", { class: "card" }, h("div", { class: "body" },
+          st.mode === "learning" ? h("div", { class: "banner" }, "🎓 מצב למידה — שום דבר לא מתפרסם") : h("div", {}, "🚀 מצב חי"),
+          !st.publishing_live ? h("div", { class: "hint" }, "🔴 הפרסום לאינסטגרם כבוי בשרת (dry-run)") : null,
+          h("div", { class: "row chips" }, modeBtn),
+          field("זמני פרסום", times, `HH:MM מופרדים בפסיק · ${st.tz}`),
+          field("שעת יצירת הצעות", gen, "HH:MM או ביטוי cron"),
+          field("תפוגת הצעות שלא נבדקו", expire),
+          h("label", { class: "field check" }, cal, h("span", {}, "📅 לוח חגים ותאריכי מותג")),
+          h("div", { class: "row chips" }, saveSettings))),
+        h("h2", {}, `📊 ${ins.days} ימים אחרונים`),
+        h("div", { class: "card" }, h("div", { class: "body" }, stats,
+          ins.top_reasons.length ? h("div", { class: "hint" }, "סיבות חוזרות: " + ins.top_reasons.map((r) => `${r.label} ×${r.n}`).join(" · ")) : null)),
+        logoutLink())));
+}
+
+function logoutLink() { return null; }
+
 // ─────────────────────────────── shell ───────────────────────────────
 
 const TABS = {
   today: renderToday,
   calendar: renderCalendar,
   library: renderLibrary,
-  brand: async () => show(h("div", { class: "empty" }, "בקרוב")),
+  brand: renderBrand,
 };
 
 function showLogin() {

@@ -34,11 +34,16 @@ logger = logging.getLogger(__name__)
 
 
 def check_prod_config(settings: Settings) -> None:
-    """Refuse to boot in production with the guessable default webhook secret."""
+    """Refuse to boot in production with a guessable or missing secret."""
     if not settings.is_dev and settings.telegram_webhook_secret == "cutebot-webhook-secret":
         raise RuntimeError(
             "TELEGRAM_WEBHOOK_SECRET is still the default value — set a random secret "
             "before running in production (anyone could forge webhook callbacks)."
+        )
+    if not settings.is_dev and len(settings.app_cookie_secret) < 32:
+        raise RuntimeError(
+            "APP_COOKIE_SECRET is missing or shorter than 32 characters — set a random "
+            "secret before running in production (it signs the mini app's login cookie)."
         )
 
 
