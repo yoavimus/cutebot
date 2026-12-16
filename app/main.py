@@ -6,19 +6,27 @@ import io
 import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Any
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
-from fastapi.responses import Response
+from fastapi.responses import FileResponse, Response
+from fastapi.staticfiles import StaticFiles
 from PIL import Image
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app import brands, render
+from app import api, brands, render
 from app.config import Settings, get_settings
 from app.db import SessionLocal, get_session, init_db
 from app.models import Post, PostStatus
-from app.notifier.telegram import TelegramNotifier, _set_webhook, process_callback, process_message
+from app.notifier.telegram import (
+    TelegramNotifier,
+    _set_webhook,
+    process_callback,
+    process_message,
+    set_menu_button,
+)
 from app.pipeline import generate, publish, queue, review
 from app.scheduler import build_scheduler, load_schedule
 
@@ -26,11 +34,16 @@ logger = logging.getLogger(__name__)
 
 
 def check_prod_config(settings: Settings) -> None:
-    """Refuse to boot in production with the guessable default webhook secret."""
+    """Refuse to boot in production with a guessable or missing secret."""
     if not settings.is_dev and settings.telegram_webhook_secret == "cutebot-webhook-secret":
         raise RuntimeError(
             "TELEGRAM_WEBHOOK_SECRET is still the default value — set a random secret "
             "before running in production (anyone could forge webhook callbacks)."
+        )
+    if not settings.is_dev and len(settings.app_cookie_secret) < 32:
+        raise RuntimeError(
+            "APP_COOKIE_SECRET is missing or shorter than 32 characters — set a random "
+            "secret before running in production (it signs the mini app's login cookie)."
         )
 
 
@@ -72,6 +85,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         await _set_webhook()
         for brand in tenants:
             await notifier.for_brand(brand).set_my_commands()
+    if not settings.is_dev and settings.public_base_url and settings.telegram_bot_token:
+        await set_menu_button(settings)  # the chat's menu button opens the mini app
     live = settings.publishing_live
     # warning-level so the publish mode is always visible in prod logs (root logger is
     # at WARNING there — app INFO is filtered). ponytail: elevate this one banner rather
@@ -90,11 +105,45 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
 
 app = FastAPI(title="CuteBot", version="0.1.0", lifespan=lifespan)
+app.include_router(api.router)
+
+_STATIC = Path(__file__).parent / "static"
+app.mount("/app/static", StaticFiles(directory=_STATIC), name="static")
+
+
+@app.get("/app")
+async def mini_app() -> FileResponse:
+    """The mini app (M13): one static page; data comes from ``/api``."""
+    return FileResponse(_STATIC / "index.html", headers={"Cache-Control": "no-cache"})
 
 
 @app.get("/health")
 async def health() -> dict[str, str]:
     return {"status": "ok"}
+
+
+# Instagram fetches slides only while the post is PUBLISHING; unpublished text stays private.
+_SLIDE_STATUSES = {PostStatus.PUBLISHING, PostStatus.PUBLISHED}
+
+
+@app.get("/media/slide/{post_id}/{n}")
+async def get_slide(
+    post_id: int, n: int, session: AsyncSession = Depends(get_session)
+) -> Response:
+    """Slide ``n`` (1-based) of a text carousel, rendered on request (CUT-87): Instagram
+    fetches one child image per slide. Only queued or published posts: suggestions stay
+    private until the owner approves them."""
+    settings = get_settings()
+    post = await session.get(Post, post_id)
+    slides = (post.carousel or {}).get("slides", []) if post is not None else []
+    if post is None or post.status not in _SLIDE_STATUSES or not 1 <= n <= len(slides):
+        raise HTTPException(status_code=404, detail="not found")
+    path = render.resolve_media_path(post.image_ref, settings)
+    if path is None:
+        raise HTTPException(status_code=404, detail="not found")
+    return Response(
+        content=render.slide_jpeg(path, slides[n - 1], n, len(slides)), media_type="image/jpeg"
+    )
 
 
 @app.get("/media/{image_ref:path}")

@@ -5,8 +5,9 @@ from __future__ import annotations
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from enum import StrEnum
+from typing import Any
 
-from sqlalchemy import Date, DateTime, ForeignKey, Index, Numeric, String, Text
+from sqlalchemy import JSON, Date, DateTime, ForeignKey, Index, Numeric, String, Text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.db import Base
@@ -38,6 +39,11 @@ class Decision(StrEnum):
     REJECT = "reject"
     # 🤏 Almost (M9): liked the direction, flawed execution. The post ends REJECTED.
     ALMOST = "almost"
+
+
+# Post.format (CUT-87). ponytail: plain strings, not an enum — two values, one column.
+SINGLE = "single"
+TEXT_CAROUSEL = "text_carousel"
 
 
 class AnchorKind(StrEnum):
@@ -135,6 +141,13 @@ class Post(Base):
     # until a second real adapter exists (YAGNI on a shared external_ids table).
     ig_container_id: Mapped[str | None] = mapped_column(String(64), default=None)
     ig_media_id: Mapped[str | None] = mapped_column(String(64), default=None)
+    # Carousel child container ids, committed one by one so a resume never recreates one.
+    ig_children: Mapped[list[str] | None] = mapped_column(JSON, default=None)
+
+    # CUT-87: ``single`` or ``text_carousel``; ``carousel`` = {slides: [str], hook_he, hook_en}.
+    # The captions stay untouched, so switching back to single is just the format flag.
+    format: Mapped[str] = mapped_column(String(16), default=SINGLE, server_default=SINGLE)
+    carousel: Mapped[dict[str, Any] | None] = mapped_column(JSON, default=None)
 
     batch_id: Mapped[int | None] = mapped_column(ForeignKey("batches.id"), default=None)
     batch: Mapped[Batch | None] = relationship(back_populates="posts")
@@ -213,7 +226,7 @@ class StockImage(Base):
 
     brand_id: Mapped[int] = mapped_column(ForeignKey("brands.id"), primary_key=True)
     image_ref: Mapped[str] = mapped_column(Text, primary_key=True)
-    source: Mapped[str] = mapped_column(String(16))  # telegram | drive | manual
+    source: Mapped[str] = mapped_column(String(16))  # telegram | app | drive | manual
     source_id: Mapped[str | None] = mapped_column(String(256), default=None)
     sha256: Mapped[str] = mapped_column(String(64))
     imported_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)

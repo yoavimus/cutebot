@@ -1,6 +1,7 @@
 # Web framework / pipeline host
 fastapi==0.115.6
 uvicorn[standard]==0.32.1
+python-multipart==0.0.20  # FastAPI form/file parsing: the mini app's photo upload (M13)
 
 # Database (async)
 sqlalchemy[asyncio]==2.0.36
@@ -25,6 +26,7 @@ httpx==0.28.1               # litellm>=1.101 needs >=0.28
 # Image handling (GET /media/... JPEG conversion for Instagram Graph)
 Pillow==11.1.0
 pillow-heif==1.8.1          # HEIC/HEIF -> JPEG on import (M11.1)
+python-bidi==0.6.6          # right-to-left order for Hebrew drawn on carousel slides (CUT-87)
 
 # Google Drive sync (M11.3): service-account JWT signing only; REST goes through httpx
 google-auth==2.62.0

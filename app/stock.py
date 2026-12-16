@@ -21,7 +21,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import pillow_heif
-from PIL import Image
+from PIL import Image, ImageOps
 from sqlalchemy import and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -225,6 +225,43 @@ async def register(
     return row
 
 
+async def save_upload(
+    session: AsyncSession,
+    brand: Brand,
+    settings: Settings,
+    content: bytes,
+    filename: str,
+    source: str,
+    source_id: str | None,
+) -> tuple[StockImage | None, bool]:
+    """An uploaded file (chat or mini app) → the library: written under a free name, then
+    ``register`` (HEIC → JPEG, duplicate skip, description). Returns ``(row, failed)``;
+    no row and not failed = a duplicate. Commits."""
+    stock_dir = brand_dir(settings, brand.stock_prefix)
+    stock_dir.mkdir(parents=True, exist_ok=True)
+    dest = unique_path(stock_dir, filename)
+    dest.write_bytes(content)
+    try:
+        row = await register(session, brand, dest, source, source_id, settings)
+    except Exception:  # noqa: BLE001 — an unreadable HEIC must not lose the rest of an album
+        logger.exception("Could not import %s", dest)
+        dest.unlink(missing_ok=True)
+        await session.commit()
+        return None, True
+    await session.commit()
+    return row, False
+
+
+def upload_summary(saved: int, dupes: int, failed: int = 0, idea: str = "") -> str:
+    parts = [f"Saved {saved} photo{'s' if saved != 1 else ''}"]
+    if dupes:
+        parts.append(f"{dupes} duplicate{'s' if dupes != 1 else ''} skipped")
+    if failed:
+        parts.append(f"{failed} failed")
+    text = ", ".join(parts)
+    return f"{text}\n💡 Idea saved: {idea}" if idea else text
+
+
 async def describe(row: StockImage, settings: Settings) -> bool:
     """Fill ``row.description`` with one vision sentence. False (row untouched) on failure,
     so the nightly fill retries it. Caller commits."""
@@ -355,6 +392,11 @@ def brand_refs(settings: Settings, brand: Brand) -> list[str]:
     return [str(p.relative_to(root)) for p in list_images(settings, brand.stock_prefix)]
 
 
+def ref_for_hash(settings: Settings, brand: Brand, h: str) -> str | None:
+    """The brand's on-disk ref whose ``ref_hash`` is ``h`` (the browser's and the app's id)."""
+    return next((r for r in brand_refs(settings, brand) if ref_hash(r) == h), None)
+
+
 @dataclass
 class PageItem:
     ref: str
@@ -363,14 +405,40 @@ class PageItem:
     banned: bool
 
 
+FILTERS = ("unused", "used", "banned", "drive")
+
+
 async def page_items(
-    session: AsyncSession, brand: Brand, settings: Settings, page: int
+    session: AsyncSession,
+    brand: Brand,
+    settings: Settings,
+    page: int,
+    only: str | None = None,
+    size: int = PAGE_SIZE,
 ) -> tuple[list[PageItem], int, int]:
-    """``(items, page, pages)`` — ``page`` is clamped into range; empty library = ([], 0, 0)."""
+    """``(items, page, pages)`` — ``page`` is clamped into range; empty library = ([], 0, 0).
+    ``only`` (one of ``FILTERS``, the mini app's chips) narrows the refs before paging."""
     refs = brand_refs(settings, brand)
-    pages = -(-len(refs) // PAGE_SIZE)
+    if only == "drive":
+        drive_refs = set(
+            await session.scalars(
+                select(StockImage.image_ref).where(
+                    StockImage.brand_id == brand.id, StockImage.source == "drive"
+                )
+            )
+        )
+        refs = [r for r in refs if r in drive_refs]
+    elif only is not None:
+        _, committed, banned = await _pools(session, brand, settings)
+        keep = {
+            "unused": lambda r: r not in committed and r not in banned,
+            "used": lambda r: r in committed,
+            "banned": lambda r: r in banned,
+        }[only]
+        refs = [r for r in refs if keep(r)]
+    pages = -(-len(refs) // size)
     page = max(0, min(page, pages - 1))
-    window = refs[page * PAGE_SIZE : (page + 1) * PAGE_SIZE]
+    window = refs[page * size : (page + 1) * size]
     if not window:
         return [], 0, 0
     when = func.coalesce(Post.published_at, Post.decided_at, Post.created_at)
@@ -403,7 +471,8 @@ async def page_items(
 
 def thumbnail(path: Path, edge: int = 320) -> bytes:
     with Image.open(path) as img:
-        img = img.convert("RGB")
+        img.draft("RGB", (edge, edge))  # JPEG: decode at 1/2–1/8 scale, ~10× faster
+        img = (ImageOps.exif_transpose(img) or img).convert("RGB")  # phone photos lie sideways
         img.thumbnail((edge, edge))
         buf = io.BytesIO()
         img.save(buf, format="JPEG", quality=80)

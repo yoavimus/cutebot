@@ -10,6 +10,8 @@ Callback data:
   ``almostr:<post_id>:<reason>``   → apply Almost with the chip (or "skip")
   ``retry:<post_id>``              → 🔁 re-caption an Almost'd post's image as a new card
   ``distill:apply|discard:<token>`` → owner's answer to a /distill brand-text proposal
+  ``car:<post_id>``                → 📑 Carousel / 🖼 Single: flip the post's format; the
+                                     first flip writes the slides and sends them as an album
   ``fix:<post_id>``                → ForceReply prompt; the owner's reply (``#<id>`` in the
                                      prompt text — stateless) replaces the caption and approves
 
@@ -42,6 +44,8 @@ from app import scheduler as sched
 from app.config import Settings, get_settings
 from app.llm import CaptionError
 from app.models import (
+    SINGLE,
+    TEXT_CAROUSEL,
     Anchor,
     AnchorKind,
     BannedImage,
@@ -53,7 +57,8 @@ from app.models import (
 )
 from app.pipeline import queue, review
 from app.pipeline.review import apply_edit, handle_decision
-from app.render import image_path, render_full_caption
+from app.render import image_path, render_full_caption, slide_jpeg
+from app.schemas import BAN_REASON, REJECT_REASONS
 
 logger = logging.getLogger(__name__)
 
@@ -61,15 +66,9 @@ _API = "https://api.telegram.org/bot{token}/{method}"
 # Telegram photo captions are capped at 1024 chars; longer captions go in a follow-up text.
 _PHOTO_CAPTION_LIMIT = 1024
 
-# Reject-reason chips shown after the first ❌ tap.
-_REJECT_REASONS: dict[str, str] = {
-    "voice": "🗣 Voice",
-    "hebrew": "🇮🇱 Hebrew",
-    "image": "🖼 Image",
-    "boring": "😴 Boring",
-}
-# Rejecting with this reason also bans the image from future suggestions.
-_BAN_REASON = "ban_image"
+# Reject-reason chips shown after the first ❌ tap; shared with the mini app (app/schemas.py).
+_REJECT_REASONS = REJECT_REASONS
+_BAN_REASON = BAN_REASON
 
 # The ✏️ Fix prompt. Stateless: the post id and the card's message id travel in the text, and
 # process_message recognises the owner's reply by this marker + _EDIT_REF.
@@ -160,19 +159,7 @@ class TelegramNotifier:
             return
         caption = _card_body(post, self._settings)
         photo_path = image_path(post, self._settings)
-        keyboard = {
-            "inline_keyboard": [
-                [
-                    {"text": "✅ Approve", "callback_data": f"approve:{post.id}"},
-                    {"text": "📚 Keep", "callback_data": f"keep:{post.id}"},
-                    {"text": "✏️ Fix", "callback_data": f"fix:{post.id}"},
-                ],
-                [
-                    {"text": "🤏 Almost", "callback_data": f"almost:{post.id}"},
-                    {"text": "❌ Reject", "callback_data": f"reject:{post.id}"},
-                ],
-            ]
-        }
+        keyboard = {"inline_keyboard": _card_keyboard(post)}
         async with httpx.AsyncClient(timeout=15) as client:
             if len(caption) <= _PHOTO_CAPTION_LIMIT:
                 resp = await client.post(
@@ -462,6 +449,26 @@ class TelegramNotifier:
         except Exception as exc:
             logger.warning("show_edited failed: card=%s error=%s", card_id, exc)
 
+    async def show_card(self, cb_message: dict, post: Post) -> None:
+        """Redraw the suggestion card in place: fresh body and buttons (CUT-87 toggle)."""
+        is_photo = "photo" in cb_message
+        key = "caption" if is_photo else "text"
+        body = _card_body(post, self._settings)
+        if is_photo and len(body) > _PHOTO_CAPTION_LIMIT:
+            body = body[: _PHOTO_CAPTION_LIMIT - 1] + "…"
+        async with httpx.AsyncClient(timeout=15) as client:
+            resp = await client.post(
+                self._url("editMessageCaption" if is_photo else "editMessageText"),
+                json={
+                    "chat_id": cb_message["chat"]["id"],
+                    "message_id": cb_message["message_id"],
+                    key: body,
+                    "reply_markup": {"inline_keyboard": _card_keyboard(post)},
+                },
+            )
+        if not resp.json().get("ok"):
+            logger.warning("show_card rejected: %s", resp.json().get("description"))
+
     async def show_reason_picker(
         self, cb_message: dict, post_id: int, almost: bool = False
     ) -> None:
@@ -475,9 +482,33 @@ class TelegramNotifier:
 
 
 def _card_body(post: Post, settings: Settings) -> str:
-    """The review card's text: the anchor line (M12), then the publishable caption."""
+    """The review card's text: the anchor line (M12), then the publishable caption (a text
+    carousel's caption is its hook lines; the slides went out as an album)."""
     caption = render_full_caption(post, settings)
+    if post.format == TEXT_CAROUSEL and post.carousel:
+        caption = f"📑 Carousel · {len(post.carousel['slides'])} slides\n\n{caption}"
     return f"{anchors.label(post.anchor)}\n\n{caption}" if post.anchor else caption
+
+
+def _card_keyboard(post: Post) -> list[list[dict[str, str]]]:
+    """The suggestion card's buttons; the last row flips the post's format (CUT-87)."""
+    pid = post.id
+    flip = _btn("🖼 Single", f"car:{pid}") if post.format == TEXT_CAROUSEL else _btn(
+        "📑 Carousel", f"car:{pid}"
+    )
+    return [
+        [_btn("✅ Approve", f"approve:{pid}"), _btn("📚 Keep", f"keep:{pid}"),
+         _btn("✏️ Fix", f"fix:{pid}")],
+        [_btn("🤏 Almost", f"almost:{pid}"), _btn("❌ Reject", f"reject:{pid}")],
+        [flip],
+    ]
+
+
+def slide_album(post: Post, settings: Settings) -> list[tuple[bytes, str]]:
+    """The carousel's rendered slides as an album (Telegram allows 2–10; slides are 3–6)."""
+    slides = (post.carousel or {}).get("slides", [])
+    src = image_path(post, settings)
+    return [(slide_jpeg(src, t, n, len(slides)), "") for n, t in enumerate(slides, 1)]
 
 
 def _btn(text: str, data: str) -> dict[str, str]:
@@ -577,7 +608,7 @@ _BRAND_SHOW_LIMIT = 3500  # inside Telegram's 4096-char cap, with the <pre> wrap
 _DISTILL_DIFF_LIMIT = 3000  # keeps rationale + diff inside Telegram's 4096-char message cap
 _EDITABLE = (PostStatus.SUGGESTED, PostStatus.APPROVED)
 _TERMINAL_CB = {PostStatus.PUBLISHING, PostStatus.PUBLISHED, PostStatus.FAILED}
-_CARD_VERBS = {"approve", "keep", "reject", "almost", "reason", "almostr", "fix"}
+_CARD_VERBS = {"approve", "keep", "reject", "almost", "reason", "almostr", "fix", "car"}
 
 
 # ─────────────────────────────── status helper ───────────────────────────────
@@ -846,10 +877,7 @@ async def _cmd_mode(
 async def _set_mode(
     session: AsyncSession, notifier: TelegramNotifier, brand: Brand, want: str
 ) -> None:
-    await prefs.set(session, brand.id, prefs.MODE, want)
-    scheduler = notifier.scheduler
-    if scheduler is not None:
-        sched.apply_mode(scheduler, want)
+    await sched.set_mode(session, notifier.scheduler, brand.id, want)
     if want == prefs.LEARNING:
         n = await queue.queue_length(session, brand.id)
         queued = f" {n} queued post(s) stay queued." if n else ""
@@ -944,8 +972,6 @@ async def _cmd_schedule(
     sub, _, rest = args.partition(" ")
     sub, rest = sub.lower(), rest.strip()
     scheduler = notifier.scheduler
-    tz = settings.schedule_tz
-    paused = await prefs.mode(session, brand.id) == prefs.LEARNING
 
     if sub == "":
         text, keyboard = await _schedule_view(session, notifier, brand, settings)
@@ -957,34 +983,27 @@ async def _cmd_schedule(
         except ValueError as exc:
             await notifier.send_message(f"{exc}\n{_SCHEDULE_USAGE}")
             return
-        await prefs.set(session, brand.id, prefs.POSTING_SLOTS, prefs.format_slots(slots))
-        if scheduler is not None:
-            sched.apply_slots(scheduler, slots, tz, paused=paused)
+        await sched.set_slots(session, scheduler, brand.id, slots, settings)
     elif sub == "generate":
         try:
             cron = prefs.parse_generation(rest)
         except ValueError:
             await notifier.send_message(f"Bad time or cron.\n{_SCHEDULE_USAGE}")
             return
-        await prefs.set(session, brand.id, prefs.GENERATION_CRON, cron)
-        if scheduler is not None:
-            sched.reschedule_generation(scheduler, cron, tz)
+        await sched.set_generation(session, scheduler, brand.id, cron, settings)
     elif sub == "expire":
-        if rest.lower() not in prefs.EXPIRE_CHOICES and not (rest.isdigit() and int(rest) > 0):
+        try:
+            await prefs.set(session, brand.id, prefs.EXPIRE_DAYS, prefs.parse_expire(rest))
+        except ValueError:
             await notifier.send_message(_SCHEDULE_USAGE)
             return
-        await prefs.set(session, brand.id, prefs.EXPIRE_DAYS, rest.lower())
     elif sub == "calendar":
         if rest.lower() not in ("on", "off"):
             await notifier.send_message(_SCHEDULE_USAGE)
             return
         await prefs.set(session, brand.id, holidays.CALENDAR, rest.lower())
     elif sub == "reset":
-        await prefs.delete(session, brand.id, prefs.POSTING_SLOTS)
-        await prefs.delete(session, brand.id, prefs.GENERATION_CRON)
-        if scheduler is not None:
-            sched.apply_slots(scheduler, settings.posting_slots_list, tz, paused=paused)
-            sched.reschedule_generation(scheduler, settings.generation_cron, tz)
+        await sched.reset_schedule(session, scheduler, brand.id, settings)
     else:
         await notifier.send_message(_SCHEDULE_USAGE)
         return
@@ -1041,13 +1060,7 @@ async def _schedule_callback(
 async def _cmd_queue(
     session: AsyncSession, notifier: TelegramNotifier, brand: Brand, args: str, settings: Settings
 ) -> None:
-    posts = (
-        await session.scalars(
-            select(Post)
-            .where(Post.brand_id == brand.id, Post.status == PostStatus.APPROVED)
-            .order_by(Post.queue_position.asc())
-        )
-    ).all()
+    posts = await queue.approved(session, brand.id)
     if not posts:
         await notifier.send_message("Queue is empty.")
         return
@@ -1239,69 +1252,31 @@ async def _calendar_callback(
     await notifier.edit_control(cb["message"], f"{cb['message'].get('text', '')}\n\n{result}", [])
 
 
-_DRIVE_OFF = "Google Drive is not set up on this server (GOOGLE_SERVICE_ACCOUNT_JSON is blank)."
-
-
 async def _cmd_drive(
     session: AsyncSession, notifier: TelegramNotifier, brand: Brand, args: str, settings: Settings
 ) -> None:
     """``/drive`` = the address to share with; ``/drive <link|id>`` = verify and link."""
     client = drive.client(settings)
     if client is None:
-        await notifier.send_message(_DRIVE_OFF)
+        await notifier.send_message(drive.OFF)
         return
-    share = (
-        f"Share a Google Drive folder with {client.email} as Editor (the bot files posted "
-        "and banned photos into sub-folders), then send /drive <folder link>."
-    )
     if not args:
-        lines = [share]
+        lines = [drive.share_hint(client)]
         if brand.drive_folder_id:
             when = brand.drive_synced_at
             last = f"{when:%d %b %H:%M} UTC" if when else "never"
             lines.append(f"Linked folder: {brand.drive_folder_id} · last sync {last} · /sync")
         await notifier.send_message("\n".join(lines))
         return
-    folder_id = drive.parse_folder_id(args)
-    if folder_id is None:
-        await notifier.send_message("That is not a Drive folder link. " + share)
-        return
-    try:
-        meta = await client.get(folder_id)
-        if meta.get("mimeType") != drive.FOLDER_MIME:
-            await notifier.send_message("That link is a file, not a folder.")
-            return
-        n = len(await client.list_images(folder_id))
-    except drive.DriveError as exc:
-        if exc.status in (403, 404):
-            await notifier.send_message(f"I can't see that folder. {share}")
-        else:
-            await notifier.send_message(f"Drive error ({exc.status}): {exc}")
-        return
-    brand.drive_folder_id = folder_id
-    await session.commit()
-    await notifier.send_message(
-        f"Linked “{meta.get('name', folder_id)}” — {n} photo(s) in it. "
-        "/sync imports them now; new ones are pulled nightly."
-    )
+    _, message = await drive.link_folder(session, brand, client, args)
+    await notifier.send_message(message)
 
 
 async def _cmd_sync(
     session: AsyncSession, notifier: TelegramNotifier, brand: Brand, args: str, settings: Settings
 ) -> None:
-    client = drive.client(settings)
-    if client is None:
-        await notifier.send_message(_DRIVE_OFF)
-        return
-    if not brand.drive_folder_id:
-        await notifier.send_message("No Drive folder linked yet — /drive shows how.")
-        return
-    try:
-        n = await drive.sync(session, brand, settings, client)
-    except drive.DriveError as exc:
-        await notifier.send_message(f"Drive sync failed ({exc.status}): {exc}")
-        return
-    await notifier.send_message(f"Drive sync: {n} new photo{'s' if n != 1 else ''} imported.")
+    _, message = await drive.sync_now(session, brand, settings)
+    await notifier.send_message(message)
 
 
 _HANDLERS: dict[str, Any] = {
@@ -1354,14 +1329,7 @@ class _Album:
 _albums: dict[str, _Album] = {}
 
 
-def _upload_summary(saved: int, dupes: int, failed: int = 0, idea: str = "") -> str:
-    parts = [f"Saved {saved} photo{'s' if saved != 1 else ''}"]
-    if dupes:
-        parts.append(f"{dupes} duplicate{'s' if dupes != 1 else ''} skipped")
-    if failed:
-        parts.append(f"{failed} failed")
-    text = ", ".join(parts)
-    return f"{text}\n💡 Idea saved: {idea}" if idea else text
+_upload_summary = stock.upload_summary
 
 
 async def _download_telegram_file(
@@ -1412,17 +1380,11 @@ async def _handle_upload(
     else:
         content, file_path = got
         ext = ext if ext in stock.IMPORTABLE else Path(file_path).suffix.lower() or ".jpg"
-        stock_dir = stock.brand_dir(settings, brand.stock_prefix)
-        stock_dir.mkdir(parents=True, exist_ok=True)
-        dest = stock.unique_path(stock_dir, (Path(name).stem or Path(file_path).stem) + ext)
-        dest.write_bytes(content)
-        try:
-            row = await stock.register(session, brand, dest, "telegram", file_id, settings)
-        except Exception:  # noqa: BLE001 — an unreadable HEIC must not lose the rest of an album
-            logger.exception("Could not import %s", dest)
-            dest.unlink(missing_ok=True)
-            row, failed = None, 1
-        await session.commit()
+        filename = (Path(name).stem or Path(file_path).stem) + ext
+        row, bad = await stock.save_upload(
+            session, brand, settings, content, filename, "telegram", file_id
+        )
+        failed = int(bad)
         saved, dupe = int(row is not None), int(row is None and not failed)
 
     # A caption makes the photo an idea (M12.1); an album carries it on one item.
@@ -1530,13 +1492,12 @@ async def _browse_callback(
     if kind not in ("b", "d"):
         await notifier.answer_callback(cb["id"], "Gone")
         return
-    ref = next((r for r in stock.brand_refs(settings, brand) if stock.ref_hash(r) == val), None)
+    ref = stock.ref_for_hash(settings, brand, val)
     if ref is None:
         await notifier.answer_callback(cb["id"], "Already gone")
         return
     if kind == "b":
-        await stock.ban_image(session, brand.id, ref)
-        await drive.write_back(session, brand.id, ref, drive.BANNED)
+        await drive.ban(session, brand.id, ref)
         toast = "🚫 Banned"
     else:
         problem = await stock.delete_image(session, brand, settings, ref)
@@ -1737,9 +1698,7 @@ async def process_callback(
             toast = "🤏 Almost" if almost else "❌ Rejected"
             toast += f" ({reason_str})" if reason else ""
         if reason == _BAN_REASON and post.status == PostStatus.REJECTED:
-            await stock.ban_image(session, brand.id, post.image_ref)
-            await session.commit()
-            await drive.write_back(session, brand.id, post.image_ref, drive.BANNED)
+            await drive.ban(session, brand.id, post.image_ref)
             toast = "❌ Rejected · 🚫 image banned"
 
         changed = pre_status != post.status
@@ -1766,6 +1725,34 @@ async def process_callback(
         else:
             await notifier.answer_callback(cb["id"], "✏️ Reply with the corrected caption")
             await notifier.prompt_edit(cb["message"], post.id)
+        return
+
+    # ── 📑 Carousel / 🖼 Single: flip the post's format (CUT-87) ─────────────────
+    if data.startswith("car:"):
+        raw_id = data.removeprefix("car:")
+        post = await review.own_post(session, brand.id, int(raw_id)) if raw_id.isdigit() else None
+        if post is None:
+            await notifier.answer_callback(cb["id"], "Post not found")
+            return
+        want = SINGLE if post.format == TEXT_CAROUSEL else TEXT_CAROUSEL
+        writing = post.status in _EDITABLE and want == TEXT_CAROUSEL and post.carousel is None
+        if writing:  # a paid call of a few seconds: answer now, Telegram allows one answer
+            await notifier.answer_callback(cb["id"], "📑 Writing the slides…")
+        try:
+            post = await review.set_format(session, brand.id, post.id, want, settings)
+        except CaptionError as exc:
+            await notifier.send_message(f"Carousel for #{raw_id} failed: {exc}")
+            return
+        assert post is not None
+        if post.format != want:
+            await notifier.answer_callback(cb["id"], f"Can't change — {post.status}")
+            return
+        if want == TEXT_CAROUSEL:
+            await notifier.send_media_group(slide_album(post, settings))
+        if not writing:
+            toast = "📑 Carousel" if want == TEXT_CAROUSEL else "🖼 Single"
+            await notifier.answer_callback(cb["id"], toast)
+        await notifier.show_card(cb["message"], post)
         return
 
     # ── 🔁 Retry an Almost'd post: same image, new card ───────────────────────
@@ -1912,6 +1899,43 @@ async def _set_webhook() -> None:
             json={"url": url, "secret_token": settings.telegram_webhook_secret},
         )
     logger.info("setWebhook -> %s", resp.json())
+
+
+_bot_username: str | None = None
+
+
+async def bot_username(settings: Settings) -> str | None:
+    """The bot's @username (``getMe``, asked once per process), for the Login Widget."""
+    global _bot_username
+    if _bot_username is None and settings.telegram_bot_token:
+        try:
+            async with httpx.AsyncClient(timeout=15) as client:
+                resp = await client.get(
+                    _API.format(token=settings.telegram_bot_token, method="getMe")
+                )
+            _bot_username = (resp.json().get("result") or {}).get("username")
+        except Exception as exc:  # noqa: BLE001 — the login page then says so
+            logger.warning("getMe failed: %s", exc)
+    return _bot_username
+
+
+async def set_menu_button(settings: Settings) -> None:
+    """Point the bot's default menu button at the mini app (M13). Never blocks startup."""
+    button = {
+        "type": "web_app",
+        "text": "CuteBot",
+        "web_app": {"url": f"{settings.public_base_url.rstrip('/')}/app"},
+    }
+    try:
+        async with httpx.AsyncClient(timeout=15) as client:
+            resp = await client.post(
+                _API.format(token=settings.telegram_bot_token, method="setChatMenuButton"),
+                json={"menu_button": button},
+            )
+        if not resp.json().get("ok"):
+            logger.warning("setChatMenuButton rejected: %s", resp.json().get("description"))
+    except Exception as exc:  # noqa: BLE001 — a menu glitch must never block startup
+        logger.warning("setChatMenuButton failed: %s", exc)
 
 
 async def _delete_webhook() -> None:

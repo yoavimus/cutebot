@@ -61,8 +61,11 @@ async def _recover_one(
         else:  # ERROR / EXPIRED — nothing was published, safe to retry
             post.status = PostStatus.APPROVED
             post.ig_container_id = None
+            post.ig_children = None  # a carousel's children expire with their parent
         return
-    post.status = PostStatus.APPROVED  # Graph was never called; safe to reset
+    # No parent container: nothing was published. A carousel's ig_children stay, so the
+    # retry reuses them instead of creating duplicates.
+    post.status = PostStatus.APPROVED
 
 
 async def recover_orphaned(

@@ -7,12 +7,14 @@ See PRODUCT_SPEC §3, §7.
 
 from __future__ import annotations
 
+import io
 from pathlib import Path
 
-from PIL import Image
+from bidi import get_display
+from PIL import Image, ImageDraw, ImageFont, ImageOps
 
 from app.config import Settings
-from app.models import Post
+from app.models import TEXT_CAROUSEL, Post
 
 _CAPTION_FIELDS = {"he": "caption_he", "en": "caption_en"}
 
@@ -47,8 +49,97 @@ def prepare_ig_image(img: Image.Image) -> Image.Image:
     return img
 
 
+# Text carousel (CUT-87): every slide is the same photo, cropped to 4:5 (IG crops a carousel
+# to its first image, so all slides share one size), with Hebrew lines over a dark band.
+SLIDE_SIZE = (1080, 1350)
+_FONT = Path(__file__).parent / "fonts" / "Heebo.ttf"
+_MARGIN = 72
+_MAX_LINES = 3
+
+
+def _font(size: int, weight: bytes = b"Bold") -> ImageFont.FreeTypeFont:
+    # BASIC layout + python-bidi: raqm needs libfribidi at runtime, which the Railway image
+    # isn't guaranteed to have. Plain Hebrew (no niqqud) needs no shaping.
+    font = ImageFont.truetype(str(_FONT), size, layout_engine=ImageFont.Layout.BASIC)
+    font.set_variation_by_name(weight)
+    return font
+
+
+def wrap_rtl(text: str, font: ImageFont.FreeTypeFont, width: int) -> list[str]:
+    """Greedy word wrap in logical order; each returned line is in visual (display) order."""
+    lines: list[str] = []
+    for word in text.split():
+        trial = f"{lines[-1]} {word}" if lines else word
+        if lines and font.getlength(get_display(trial)) <= width:
+            lines[-1] = trial
+        else:
+            lines.append(word)
+    return [get_display(line) for line in lines]
+
+
+def render_slide(img: Image.Image, text: str, n: int, total: int) -> Image.Image:
+    """One carousel slide: the photo at 1080×1350, ``text`` on a bottom gradient, ``n/N``."""
+    w, h = SLIDE_SIZE
+    upright = ImageOps.exif_transpose(img) or img
+    base = ImageOps.fit(upright.convert("RGB"), SLIDE_SIZE)
+    size = 64
+    while True:  # shrink until the text fits in _MAX_LINES (a ≤70-char slide fits at ~56px)
+        font = _font(size)
+        lines = wrap_rtl(text, font, w - 2 * _MARGIN)
+        if len(lines) <= _MAX_LINES or size <= 36:
+            break
+        size -= 4
+    line_h = round(size * 1.35)
+    block = line_h * len(lines)
+    band = max(round(h * 0.42), block + 3 * _MARGIN)
+    shade = Image.new("L", (1, band))
+    for y in range(band):  # transparent → 85% black over the top 60%, then flat
+        shade.putpixel((0, y), round(215 * min(1.0, y / (band * 0.6))))
+    overlay = Image.new("RGBA", (w, band), (0, 0, 0, 0))
+    overlay.putalpha(shade.resize((w, band)))
+    base.paste(overlay, (0, h - band), overlay)
+
+    draw = ImageDraw.Draw(base)
+    y = h - _MARGIN - block
+    for line in lines:
+        draw.text(
+            (w // 2, y + line_h // 2),
+            line,
+            font=font,
+            fill="white",
+            anchor="mm",
+            stroke_width=2,
+            stroke_fill=(0, 0, 0),
+        )
+        y += line_h
+    marker = _font(34, b"Medium")
+    draw.text(
+        (_MARGIN // 2, _MARGIN // 2),
+        f"{n}/{total}",
+        font=marker,
+        fill="white",
+        stroke_width=3,
+        stroke_fill=(0, 0, 0),
+    )
+    return base
+
+
+def slide_jpeg(path: Path, text: str, n: int, total: int) -> bytes:
+    with Image.open(path) as img:
+        buf = io.BytesIO()
+        render_slide(img, text, n, total).save(buf, format="JPEG", quality=90)
+    return buf.getvalue()
+
+
 def render_full_caption(post: Post, settings: Settings) -> str:
-    """Compose the publishable caption: primary, then secondaries, then the disclaimer."""
+    """Compose the publishable caption: primary, then secondaries, then the disclaimer.
+
+    A text carousel (CUT-87) carries only its two hook lines: the slides hold the text.
+    """
+    if post.format == TEXT_CAROUSEL and post.carousel:
+        return "\n\n".join(
+            [post.carousel["hook_he"], post.carousel["hook_en"], settings.post_disclaimer]
+        )
     languages = [settings.primary_language, *settings.secondary_languages_list]
     captions = [
         getattr(post, _CAPTION_FIELDS[lang]) for lang in languages if lang in _CAPTION_FIELDS

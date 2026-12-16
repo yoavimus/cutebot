@@ -25,9 +25,7 @@ async def push(session: AsyncSession, settings: Settings) -> str:
     new = Path(settings.brand_file).read_bytes().decode("utf-8")
     if new == brand.brand_text:
         return "Row already matches the file."
-    brand.brand_text_prev = brand.brand_text
-    brand.brand_text = new
-    await session.commit()
+    await brands.set_text(session, brand, new)
     return f"Pushed {settings.brand_file} to brand {brand.id} (previous kept)."
 
 

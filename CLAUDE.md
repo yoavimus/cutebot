@@ -15,8 +15,11 @@ everywhere, brand text in the DB with `brand.md` as seed, cost per post) and med
 Telegram files + albums, `/stock` thumbnail browser, Google Drive folder sync with
 posted/banned write-back, `stock_images` provenance) and anchors (M12: `/idea`, captioned
 photos and an opt-in holiday/`/date` calendar steer posts; photo descriptions pick the photo;
-dated queue windows; unreviewed suggestions expire) — M0–M12. Next (2026-10-14 order):
-beta onboarding → IG DM assistant → analytics → limits; carousels as filler — `docs/ROADMAP.md`. Instagram-only until a brand asks otherwise.
+dated queue windows; unreviewed suggestions expire) and M13 part 1 (a Telegram Mini App at
+`/app` — Today · Calendar · Library · Brand over a `/api` layer with initData / Login Widget
+auth — and the single-image text carousel: 📑 slides of Hebrew on the photo, IG `CAROUSEL`
+publish) — M0–M13.1. Next (2026-10-14 order): beta onboarding (CUT-94) → IG DM assistant →
+analytics → limits — `docs/ROADMAP.md`. Instagram-only until a brand asks otherwise.
 
 ## Docs layout
 

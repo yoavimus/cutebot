@@ -37,6 +37,7 @@ the index. Details of what each one changed live in those plans and in git.
 | M10 — Tenant seam | `brands` table (one default row, chat id → brand), `brand_id` on posts/batches/feedback/banned_images/settings (migration 0009), brand text in the DB with `brand_text_prev` (`/distill` edits the row, `/brand`, `scripts/brand_sync.py`; `brand.md` = seed), tokens + `cost_usd` per post/batch with a `/status` cost line (migration 0010). Nothing visible changes (CUT-73…76) | 2026-10-21 | `docs/archive/M10_PLAN.md` |
 | M11 — Media v2 | Telegram `document` originals + albums (one reply per album), HEIC → JPEG, SHA-256 duplicate skip, `stock_images` provenance + `brands.drive_*` (migration 0011); `/stock › Browse` thumbnail pages with 🚫 ban / 🗑 delete to `.trash` (30-day purge), volume warning on the home card; Google Drive folder sync (`/drive`, `/sync`, nightly) with `posted/` / `banned/` write-back (CUT-77…80) | 2026-10-29 | `docs/archive/M11_PLAN.md` |
 | M12 — Anchors | `/idea <text>` and captioned photos become anchors (`anchors` table, `posts.anchor_id`, migration 0012) that steer a post's subject (`<anchor>` prompt block, card line, at most half of a batch anchored); one-time vision descriptions per stock photo + a text pick of the best photo per anchor (`describe-stock` nightly); opt-in calendar asking a week before Israeli holidays (pyluach) and `/date` brand dates; dated posts publish from 3 days before their date and expire after it; unreviewed suggestions expire after `expire_days` (status `expired`) (CUT-81…85) | 2026-12-09 (PR pending) | `docs/archive/M12_PLAN.md` |
+| M13 part 1 — Mini app + text carousel | Telegram Mini App at `/app` (Today · Calendar · Library · Brand) over a `/api` JSON layer with initData auth, the same app on the desktop via the Login Widget and a signed session cookie, menu button at boot; single-image text carousel: `📑 Carousel` on the card, 3–6 Hebrew slides rendered on the photo (Heebo + `python-bidi`), IG `CAROUSEL` publish with child-container resume (`posts.format/carousel/ig_children`, migration 0013) (CUT-87, CUT-89…93) | 2026-12-16 (PR pending) | `docs/archive/M13_KICKOFF.md` |
 
 ---
 
@@ -45,26 +46,17 @@ the index. Details of what each one changed live in those plans and in git.
 
 | # | Milestone | What ships | Size |
 |---|-----------|------------|------|
-| M13 | **Mini app + beta onboarding** | Telegram Mini App replaces the console (Today · Calendar · Library · Brand tabs, same app at a desktop URL via Login Widget — `docs/issues/yoav_notes_10_12_2026_findings.md` §1); its first-run screens are the onboarding wizard for an unknown chat (name → brand voice from pasted text or 5 questions → photos → connect Instagram → schedule → starts in learning mode); per-brand IG token + refresh job. **Start the Meta review for messaging here** (weeks of lead time) | 2–3 wk |
+| M13 | **Beta onboarding** (CUT-94; the mini app shipped in part 1, above) | the mini app's first-run screens become the onboarding wizard for an unknown chat (name → brand voice from pasted text or 5 questions → photos → connect Instagram → schedule → starts in learning mode); per-brand IG token + refresh job. **Start the Meta review for messaging here** (weeks of lead time) | 2–3 wk |
 | M14 | **Instagram DM assistant** | three tiers from a `## DM guidelines` brand section: auto-answer only with a cited guideline line, draft-to-Telegram (✅ Send / ✏️ Fix / ❌, 24h-window countdown on the card), escalate to the owner with the thread; `Post` generalises to a reviewable item; replies feed learning like posts | 2 wk |
 | M15 | **Analytics loop** | nightly IG insights into `post_metrics`, top performers in the learning context, weekly digest DM — once there is published data | 3 d |
 | M16 | **Limits & billing** | per-brand usage caps (cost is already stored per post/batch since M10), manual invoicing; payment provider only when a brand asks to pay | 3–4 d |
-| — | **Carousels** | filler between any two milestones; design below | 2–3 d |
 
 Open owner steps (M9 shipped — deploy, then `/mode learning`): the paid learning A/B (`eval_models
 --learning` vs plain on Opus 5.5 against a prod snapshot → DEV_GUIDELINES "Model
 decision") and a real-chat round-trip of ✏️ Fix and `/distill`.
 
-**Carousel design** (graduated from backlog 2026-10-05):
-- Storage: JSON list column `image_refs` on `Post` (one migration; `image_ref` stays as
-  the cover). A join table only when slides need per-slide captions.
-- Generation: 3–5 unused images in one vision call → connecting story + one caption.
-- Review: `sendMediaGroup` for the images; media groups can't carry inline buttons, so
-  the Approve/Reject card is a second message (`send_suggestion` rework).
-- Publish: IG Graph N child containers → one `CAROUSEL` container → publish; the
-  existing container-resume/idempotency path extends to it.
-- **First task: a `## Carousels` section in the brand text with 2–3 sample stories** —
-  the prompt can't be written without knowing what a good one looks like.
+Multi-image carousels (3–5 photos, one story) reuse the CUT-87 publish path: child
+containers in `ig_children`, then one `CAROUSEL` container.
 
 ## Backlog (untriaged)
 

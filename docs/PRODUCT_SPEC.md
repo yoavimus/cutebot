@@ -29,7 +29,7 @@ publishes them on a fixed schedule — learning from every approve/reject.
 | Stage | Trigger | Module | Output |
 |-------|---------|--------|--------|
 | 1. Generate | `GENERATION_CRON` (default 9am daily) | `app/pipeline/generate.py` | N `Post` rows, status `suggested` — each starts from a stock image, then a caption written to match it; up to half are anchored (M12): the post is about an owner idea or date, on the photo that fits it best |
-| 2. Review | immediately after generation | `app/pipeline/review.py` + `app/notifier/` | each post DM'd with Approve / Keep / Fix / Almost / Reject; `Feedback` row on decision |
+| 2. Review | immediately after generation | `app/pipeline/review.py` + `app/notifier/` (+ the mini app, M13) | each post DM'd with Approve / Keep / Fix / Almost / Reject (and 📑 Carousel); the same verdicts in the mini app's Today tab; `Feedback` row on decision |
 | 3. Queue | on Approve | `app/pipeline/queue.py` | post moves to status `approved`, ordered in queue |
 | 4. Publish | each slot in `POSTING_SLOTS` | `app/pipeline/publish.py` + `app/publishers/` | front-of-queue post → all networks; status `published` |
 
@@ -70,6 +70,41 @@ line. An anchor is spent when `uses_left` of its posts are approved or kept, cou
 image refs (a rejected post gives it back, a 🔁 retry keeps it). A dated post publishes
 only from 3 days before its date to the date (`SCHEDULE_TZ`). `/stock` lists the anchors
 with a 🗑 each.
+
+### Text carousel (CUT-87)
+
+A post can go out as a **text carousel**: 3–6 slides of the same photo (cropped to 4:5,
+1080×1350), each carrying one or two Hebrew lines on a dark band at the bottom with an
+`n/N` marker (`render.render_slide`: bundled Heebo, `python-bidi`). The card's `📑 Carousel`
+button makes one text call (`llm.carousel_text` → `CarouselText`: slides ≤ 70 chars, a
+Hebrew and an English hook), stores it on `Post.carousel`, sets `Post.format =
+text_carousel` and sends the slides as an album; `🖼 Single` switches back. The captions are
+never touched. A carousel's caption is the two hooks plus the disclaimer. Slides are
+rendered on request at `GET /media/slide/{post_id}/{n}` (approved/publishing/published posts
+only); Instagram gets one `is_carousel_item` container per slide (`Post.ig_children`,
+committed one by one so a resume reuses them), then a `CAROUSEL` container, then publish.
+
+### Mini app (M13)
+
+The owner's second surface next to the chat: a Telegram Mini App at `/app` (static page in
+`app/static/`, vanilla JS, Hebrew-first RTL, Telegram theme colours), opened from the bot's
+menu button. The chat keeps the suggestion cards, one-tap verdicts and alerts; the app
+covers the console:
+
+- **Today** — open suggestions and failed posts; ✅ 📚 ✏️ 🤏 🔁 ❌ with the chat's reason chips.
+- **Calendar** — the next 14 days: the queue with each post's projected slot
+  (`queue.project`, which replays the posting tick), dated anchors, holidays (calendar on),
+  failed posts; ↑ ↓ ▶ ✕ per post.
+- **Library** — photo grid with filters, multi-select ban/delete, upload from the phone, the
+  Drive link and sync, ideas & dates.
+- **Brand** — brand text editor, `/distill` proposal as a diff (accept/discard whole),
+  settings (post times, generation time, expiry, calendar, learning/live), 30-day insight.
+
+`/api/*` (`app/api.py`) is a thin JSON layer over the same module functions the chat calls.
+**Auth:** inside Telegram, `Authorization: tma <initData>` (HMAC with the bot token, ≤ 24 h
+old); on a desktop browser the Telegram Login Widget posts to `/api/login`, which sets a
+30-day HttpOnly/Secure/SameSite=Lax cookie signed with `APP_COOKIE_SECRET`
+(`app/webauth.py`). Either way the Telegram user id must be a brand's owner chat, else 401.
 
 ## 3. Architecture
 
@@ -146,7 +181,9 @@ external worker in v1 — the scheduler runs in the app process.
   (`app/brands.py`) and unknown chats are ignored. One bot, one schedule per process until M13.
 - **Post** — `id, brand_id, image_ref, caption_he, caption_en, visual_concept, rationale, status,
   created_at, decided_at, published_at, queue_position, source_batch_id, retry_of, anchor_id,
-  tokens_in, tokens_out, cost_usd` (the last three null when the provider reported no usage or the model has no price). `image_ref` is
+  format, carousel, ig_container_id, ig_media_id, ig_children, tokens_in, tokens_out,
+  cost_usd` (`format` = `single|text_carousel` and `carousel` = `{slides, hook_he, hook_en}`
+  since CUT-87; the last three null when the provider reported no usage or the model has no price). `image_ref` is
   chosen **first** — it points at the selected stock image (a path/key into the owner's
   stock library) — and `caption_he` (primary) / `caption_en` / `visual_concept` are then
   written to match it. The AI-disclosure line is **not** stored per row; it's composed
@@ -161,7 +198,7 @@ external worker in v1 — the scheduler runs in the app process.
 - **BannedImage** — `brand_id, image_ref, banned_at` (key: brand + image) — stock images retired from future batches
   (🚫 Ban image); the file stays on disk.
 - **StockImage** (`stock_images`, M11) — `brand_id, image_ref` (key), `source`
-  (`telegram|drive|manual`), `source_id` (Telegram or Drive file id), `sha256`, `imported_at`,
+  (`telegram|app|drive|manual`), `source_id` (Telegram or Drive file id), `sha256`, `imported_at`,
   `deleted_at`, `description`, `described_at` — provenance of one stock file; index on
   (`brand_id`, `sha256`) for the duplicate skip. `description` (M12) is one vision sentence,
   written when a Telegram upload is imported and by the nightly `describe-stock` job (≤ 50
@@ -207,6 +244,10 @@ disclosure wording.
   `approved` status; never auto-approve.
 - **Webhook authenticity.** The Telegram webhook validates the secret token before
   acting on a callback.
+- **Mini app auth is a trust boundary.** Every `/api` call proves a Telegram identity
+  (signed `initData` or the signed session cookie) that maps to a brand's owner chat; a
+  blank bot token or cookie secret refuses everything, and production refuses to boot
+  without `APP_COOKIE_SECRET`.
 - **Idempotent publishing.** A post moves to `publishing` before network calls so a
   retry/crash can't double-post; success → `published`, failure → `failed`.
 - **AI disclosure is mandatory.** Every post shown for review and every post published
@@ -234,7 +275,8 @@ Items defined at v1 (2026-07), with status:
   owner notification channel if a beta brand needs it. Discord/Slack only if asked for.
 - **E. Real publishers** — **Instagram shipped (M7)**; Instagram-only until a brand asks
   for another network (X is pay-per-use and cheap; the work is per-network captions).
-  **Carousel posts** (IG `CAROUSEL` container) are the next publisher item.
+  The single-image **text carousel** shipped with M13 part 1 (§2); multi-image carousels
+  reuse its `CAROUSEL` publish path.
 - **H. Instagram DM assistant** (added 2026-10-14) — replies to customer DMs/comments
   from a brand DM-guidelines section: auto-answer only with a cited guideline, otherwise
   draft to the owner for ✅/✏️/❌ within Meta's 24h window, escalate when a human is
@@ -244,5 +286,5 @@ Items defined at v1 (2026-07), with status:
 
 ## 9. Out of scope
 
-Web dashboard, payment, per-post scheduling beyond fixed daily slots, and AI image
+A web dashboard beyond the owner's mini app (§2), payment, per-post scheduling beyond fixed daily slots, and AI image
 generation (§3, §8.B). Multi-tenant and analytics are roadmap items (§8.F/G), not v1.

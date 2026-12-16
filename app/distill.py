@@ -25,6 +25,7 @@ class Proposal:
     token: str
     diff: str
     rationale: str
+    new: str = ""  # the full proposed text (the mini app shows it; the chat shows the diff)
 
 
 _PENDING: dict[str, tuple[int, str, str]] = {}  # token -> (brand id, base text, new text)
@@ -52,7 +53,7 @@ async def propose(session: AsyncSession, settings: Settings, brand: Brand) -> Pr
         return f"No changes proposed. {result.rationale}"
     token = secrets.token_hex(4)
     _PENDING[token] = (brand.id, current, result.new_brand)
-    return Proposal(token, diff, result.rationale)
+    return Proposal(token, diff, result.rationale, result.new_brand)
 
 
 async def apply(session: AsyncSession, brand: Brand, token: str) -> str:
@@ -63,9 +64,7 @@ async def apply(session: AsyncSession, brand: Brand, token: str) -> str:
     _, base, new = pending
     if brands.text(brand) != base:
         return "Brand text changed since this proposal — run /distill again."
-    brand.brand_text_prev = brand.brand_text
-    brand.brand_text = new
-    await session.commit()
+    await brands.set_text(session, brand, new)
     return "✅ Applied — brand text updated (previous kept as brand_text_prev)."
 
 

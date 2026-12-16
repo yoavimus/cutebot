@@ -122,6 +122,14 @@ def parse_slots(raw: str) -> list[tuple[int, int]]:
     return unique
 
 
+def parse_expire(raw: str) -> str:
+    """``3`` / ``7`` / ``14`` / ``never`` or any positive whole number of days; ValueError else."""
+    raw = raw.strip().lower()
+    if raw in EXPIRE_CHOICES or (raw.isdigit() and int(raw) > 0):
+        return raw
+    raise ValueError(f"bad expiry {raw!r}")
+
+
 def format_slots(slots: list[tuple[int, int]]) -> str:
     return ",".join(f"{h:02d}:{m:02d}" for h, m in slots)
 

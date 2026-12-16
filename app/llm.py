@@ -18,7 +18,15 @@ from pydantic import ValidationError
 
 from app.config import Settings
 from app.learning import LearningContext, render
-from app.schemas import BrandProposal, PhotoDescription, PhotoPick, PostSuggestion
+from app.models import Post
+from app.schemas import (
+    SLIDE_MAX,
+    BrandProposal,
+    CarouselText,
+    PhotoDescription,
+    PhotoPick,
+    PostSuggestion,
+)
 from app.stock import load_image_b64
 
 logger = logging.getLogger(__name__)
@@ -336,3 +344,59 @@ async def pick_image(subject: str, photos: list[tuple[str, str]], settings: Sett
     except (json.JSONDecodeError, ValidationError) as exc:
         raise CaptionError(str(exc)) from exc
     return ref if ref in dict(photos) else None
+
+
+_CAROUSEL_PROMPT = """\
+This Instagram post will go out as a text carousel: 3 to 6 slides of the same photo, each
+carrying one short Hebrew line drawn on the image, read in order. Rewrite the post below as
+those slides, in the same voice: native Hebrew, each slide at most 60 characters, the story
+told across the slides. Then write one hook line in Hebrew and one in English for the caption
+under the carousel (it replaces the full caption).
+
+<caption_he>
+{he}
+</caption_he>
+<caption_en>
+{en}
+</caption_en>
+
+Return ONLY a JSON object: {{"slides": ["...", "..."], "hook_he": "...", "hook_en": "..."}}
+"""
+
+
+def _stub_carousel(post: Post) -> CarouselText:
+    """Offline: pack the Hebrew caption's words into up to 6 slides of ≤ SLIDE_MAX chars."""
+    slides: list[str] = []
+    for word in post.caption_he.split():
+        if slides and len(slides[-1]) + 1 + len(word) <= SLIDE_MAX:
+            slides[-1] += " " + word
+        elif len(slides) < 6:
+            slides.append(word[:SLIDE_MAX])
+    slides += ["…"] * (3 - len(slides))
+    return CarouselText(
+        slides=slides,
+        hook_he=post.caption_he.split("\n")[0][:120],
+        hook_en=post.caption_en.split("\n")[0][:120],
+    )
+
+
+async def carousel_text(post: Post, settings: Settings) -> CarouselText:
+    """One text call: the post's captions → slides + hooks (CUT-87, on the owner's tap)."""
+    if not _has_provider_key(settings):
+        return _stub_carousel(post)
+    response = await _complete(
+        [
+            {"role": "system", "content": _SYSTEM_PROMPT},
+            {
+                "role": "user",
+                "content": _CAROUSEL_PROMPT.format(he=post.caption_he, en=post.caption_en),
+            },
+        ],
+        settings,
+    )
+    content = _strip_fences(response["choices"][0]["message"]["content"])
+    try:
+        return CarouselText.model_validate(_unwrap_json_envelope(json.loads(content)))
+    except (json.JSONDecodeError, ValidationError) as exc:
+        logger.error("LLM returned invalid carousel text: %.200s", content)
+        raise CaptionError(str(exc)) from exc

@@ -89,6 +89,20 @@ double-post. Only `ok` → `published`; failure → `failed` (re-queueable later
   `MissingGreenlet`.
 - **Dates the owner sees are `SCHEDULE_TZ` dates** (`queue.today_local()`), never UTC.
 
+## Mini app (M13) lessons
+
+- **`/api` is a door like the chat, not a second implementation.** Routes call the module
+  functions the chat handlers call (`review.*`, `queue.*`, `drive.link_folder`,
+  `stock.save_upload`, `scheduler.set_*`, `brands.set_text`); logic that lived inside a
+  `_cmd_*` handler moves into such a function first.
+- **Auth is the trust boundary.** Both proofs (initData, session cookie) refuse everything
+  when their key (bot token, `APP_COOKIE_SECRET`) is blank; tests sign real payloads.
+- **An `<img>` can't send `Authorization`.** `/api` images go through `fetch` → blob URL
+  (`authImg` in `app.js`); public `/media` stays a plain `src`.
+- **JSON columns don't track in-place mutation** — assign a new list (`post.ig_children =
+  list(children)`) before committing.
+- **The URL hash belongs to Telegram** (`#tgWebAppData=…`): no hash routing in the app.
+
 ## Hebrew quality gate
 
 The LLM must produce **native-quality Hebrew** — written in Hebrew, not translated from English.
