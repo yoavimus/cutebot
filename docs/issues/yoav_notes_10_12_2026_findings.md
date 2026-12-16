@@ -110,7 +110,10 @@ brands, and the calls share the weekly allowance you code with.
 **feedback** - ok, fine by me. no need to display these again
 **→ (On the terms and weekly-allowance section.) Collapsed to the one line above and saved as a decision, so I won't raise it again. The only time it comes back is as a single checklist item in the M13 plan: switch `DEFAULT_LLM_MODEL` back to the API key.**
 
-### The setup (general purpose, not CuteBot-specific)
+**feedback** - im moving this item to a different project, the other project will set up the server, this project just has to connect to it.
+**→ (On §3 "The setup".) Agreed. The server, the runner and the box setup now belong to the server project; the setup section below is reference only. The code I already wrote (`~/Projects/claude-runner`: runner, tests, README with the box steps) can be that project's starting point, or it can discard it. CuteBot's whole part is the client: the `claude-cli/` branch in `app/llm.py`, two env vars (`CLAUDE_RUNNER_URL`, `CLAUDE_RUNNER_TOKEN`), and a fallback to the API key. The only thing CuteBot needs from the server project is the request contract written under "CuteBot side" below. CUT-86 is narrowed to match.**
+
+### The setup (owned by the server project — reference only)
 
 ```
 Hetzner VPS (smallest shared-CPU box is enough; Claude runs remotely, the box only waits)
@@ -140,6 +143,11 @@ Hetzner VPS (smallest shared-CPU box is enough; Claude runs remotely, the box on
 
 ### CuteBot side
 
+**Contract it needs from the server** (what `~/Projects/claude-runner` implements): `POST /run`,
+`Authorization: Bearer <token>`, body `{prompt, system?, model?, schema?, files?: [{name, b64}]}`,
+response = Claude Code's `--output-format json` object (`structured_output`, `is_error`, `usage`).
+Images are sent as `files`, and the prompt says "Read <name>".
+
 `app/llm.py` is the single seam: add one branch in `_complete` — model ids starting `claude-cli/`
 go to the runner instead of LiteLLM. Everything above it (schemas, retries, stubs) is unchanged.
 Costs per post record `0` (subscription) with a `via=cli` marker so the M16 limits work isn't
@@ -149,7 +157,7 @@ Trade-offs: each call takes a few seconds longer (Claude Code start-up) — irre
 scheduled batches, noticeable on `/generate`. One more box to keep alive; if it's down, fall
 back to the API key automatically (the runner returns 503 → `_complete` retries via LiteLLM).
 
-**Size:** server ~half a day (mostly Tailscale + token), runner + `llm.py` branch ~half a day.
+**Size (CuteBot only):** `llm.py` branch + env vars + fallback ~half a day, once the server project gives a URL and token.
 
 **Decided:** go ahead, own brand only; a fresh box of your own.
 **feedback** - fresh box of course! and its ok to move forward
