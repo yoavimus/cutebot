@@ -68,7 +68,62 @@ curl -s -X POST http://127.0.0.1:8002/dev/requeue/42 | jq
 # Not dev-gated — Graph is an anonymous fetcher. Always returns JPEG (Pillow
 # conversion), 404s outside stock_images_dir.
 curl -s -o out.jpg -w '%{http_code} %{content_type}\n' http://127.0.0.1:8002/media/<image_ref>
+# Text-carousel slide n (1-based, CUT-87), rendered on request at 1080x1350; 404 unless the
+# post is approved/publishing/published and has slide n.
+curl -s -o slide.jpg -w '%{http_code}\n' http://127.0.0.1:8002/media/slide/<post_id>/<n>
 ```
+
+## Text-carousel spike (CUT-87)
+
+```bash
+# Render a post's carousel slides into a folder to judge them by eye. Stored slide text
+# wins; otherwise the Hebrew caption is packed into slides (free), or --llm makes the real
+# carousel_text call (paid, not saved). Reads DATABASE_URL and STOCK_IMAGES_DIR.
+python -m scripts.render_slides 41 42 43 --out /tmp/slides [--llm]
+```
+
+## Mini app (M13)
+
+```bash
+# The page (static, no build step) and its assets:
+curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8002/app     # app/static/index.html
+#   /app/static/app.js · /app/static/app.css
+# Open it in a normal browser as the owner: sign initData with the boot's bot token for the
+# owner's user id (tests/test_api.py::init_data shows how), then
+#   http://127.0.0.1:8002/app#tgWebAppData=<urlencoded initData>&tgWebAppVersion=8.0
+# Without initData the page shows the Telegram Login Widget (needs BotFather /setdomain).
+```
+
+Every `/api` route needs `Authorization: tma <initData>` (Mini App, ≤ 24 h old) or the
+`cutebot_session` cookie from `POST /api/login` (desktop, 30 days, signed with
+`APP_COOKIE_SECRET`); the Telegram user must be a brand's owner chat, else 401.
+
+| Route | Does |
+|-------|------|
+| `GET /api/me` | brand name + the reason chips |
+| `GET /api/today` | open suggestions (newest first) + failed posts |
+| `POST /api/posts/{id}/verdict` `{decision, reason?}` | `review.handle_decision`; `reason: ban_image` (reject only) also bans the photo |
+| `POST /api/posts/{id}/edit` `{lang, text}` | `review.apply_edit` (suggested → approved) |
+| `POST /api/posts/{id}/retry` | `review.retry` of an 🤏 Almost post |
+| `POST /api/posts/{id}/requeue` | `queue.requeue` of a failed post |
+| `GET /api/calendar` | next 14 days: queue with projected `slot`, dated anchors, holidays (calendar on), failed |
+| `POST /api/posts/{id}/move` `{direction: up\|down}` | swap `queue_position` with the neighbour |
+| `POST /api/posts/{id}/publish-now` | `publish.publish_by_id`; 409 in learning mode |
+| `POST /api/posts/{id}/unqueue` | reject, like `/queue`'s ❌ Drop |
+| `GET /api/stock?filter=unused\|used\|banned\|drive&page=n` | 30-photo grid page + counts |
+| `GET /api/stock/thumb/{hash}` | 320 px thumbnail |
+| `POST /api/stock/action` `{action: ban\|unban\|delete, hashes}` | per photo `ok` / `missing` / `in use` |
+| `POST /api/stock/upload` (multipart `files`) | same path as a chat upload (`stock.save_upload`), source `app`; ≤ 30 MB a file |
+| `GET /api/drive` · `POST /api/drive` `{link}` · `POST /api/drive/sync` | status · `/drive <link>` · `/sync` |
+| `GET /api/anchors` · `POST /api/anchors` `{text, date?}` · `DELETE /api/anchors/{id}` | ideas & dates with the posts they hold · `/idea` or `/date` · delete |
+| `GET /api/brand` · `PUT /api/brand` `{text}` | brand text (old one kept in `brand_text_prev`) |
+| `POST /api/brand/distill` · `POST /api/brand/distill/{token}/apply\|discard` | `/distill` proposal (paid) · its answer |
+| `GET /api/settings` · `PUT /api/settings` | post times, generate time, expiry, calendar, mode — through `/schedule`'s and `/mode`'s setters |
+| `GET /api/insight` | cost this/last month, 30-day verdict rates, top 3 reasons |
+| `GET /api/login` · `POST /api/login` · `POST /api/logout` | bot username for the widget · widget payload → cookie · clear it |
+
+At boot in production with `PUBLIC_BASE_URL` set, the bot's default menu button
+(`setChatMenuButton`) opens `<PUBLIC_BASE_URL>/app`.
 
 ## Telegram review channel
 
@@ -153,6 +208,7 @@ expired card toasts "Expired" and changes nothing.
 | `almost:<id>` → `almostr:<id>:<chip\|skip>` | 🤏 right direction, flawed; post ends `rejected`, Feedback `almost` |
 | `retry:<id>` | 🔁 re-caption an Almost'd post's image as a new card (`Post.retry_of`) |
 | `fix:<id>` | ForceReply prompt for the corrected caption |
+| `car:<id>` | 📑 Carousel / 🖼 Single (CUT-87): the first switch writes the slides (one paid text call) and sends them as an album; the card shows the hooks |
 | `postnow:<id>` / `drop:<id>` | `/queue` row buttons → `publish_by_id` / reject (owner-gated) |
 | `stk:p:<page>` | Stock › Browse: sends the page's 10 thumbnails (320 px, `n · used k×, last d Mon`) + one control message |
 | `stk:b:<h>` / `stk:d:<h>` | control row 🚫 ban / 🗑 delete (`<h>` = 10-char hash of the ref); delete moves the file to `stock/.trash/<brand id>/` and sets `deleted_at`; refused while a suggested/approved/publishing post uses it. `stk:n` = inert ✖ |
@@ -273,6 +329,10 @@ pytest -m live        # live integration tests (requires ANTHROPIC_API_KEY in en
    INSTAGRAM_ACCESS_TOKEN=<long-lived token — see docs/INSTAGRAM_RUNBOOK.md>
    INSTAGRAM_IG_USER_ID=<IG Business account id>
    PUBLIC_BASE_URL=https://<your-service>.up.railway.app   # usually = TELEGRAM_WEBHOOK_BASE
+   # Mini app (M13): boot refuses production without it; PUBLIC_BASE_URL also sets the
+   # bot's menu button to <PUBLIC_BASE_URL>/app. Desktop login also needs BotFather
+   # /setdomain → the PUBLIC_BASE_URL domain.
+   APP_COOKIE_SECRET=<python -c "import secrets; print(secrets.token_hex(32))">
    ```
 
 4. Set healthcheck path to `/health` in Railway service settings.
