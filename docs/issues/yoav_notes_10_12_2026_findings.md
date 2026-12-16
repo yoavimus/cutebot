@@ -1,7 +1,8 @@
 # Owner notes 2026-12-10 — decisions
 
 Source: `docs/issues/yoav notes 10_12_2026.txt` (3 items). Approved 2026-12-13.
-Tickets: CUT-86 (§3, client), CUT-87 (§2). §1 is part of M13.
+Tickets: CUT-87 (§2). §1 is part of M13. Item 3 (subscription server) dropped 2026-12-16:
+the runtime stays on the API key.
 
 ---
 
@@ -75,21 +76,3 @@ never the full text.
 **Size:** ~2 d, after a half-day spike on the renderer (Hebrew line breaking and font size on busy
 photos): render 10 real posts, judge them in Telegram.
 
----
-
-## 3. Runtime LLM through the Claude subscription server — CUT-86
-
-The server is built and run by a separate project. CuteBot only connects to it. Own brand only:
-switch `DEFAULT_LLM_MODEL` back to the API key before M13 brings in an outside brand.
-
-**Contract CuteBot expects:** `POST /run`, `Authorization: Bearer <token>`, body
-`{prompt, system?, model?, schema?, files?: [{name, b64}]}`; response = Claude Code's
-`--output-format json` object (`structured_output`, `is_error`, `usage`). Images are sent as
-`files`, and the prompt says "Read <name>".
-
-**CuteBot change:** one branch in `app/llm.py` `_complete` — model ids starting `claude-cli/` go to
-the server instead of LiteLLM. Env: `CLAUDE_RUNNER_URL`, `CLAUDE_RUNNER_TOKEN`. When the server
-returns 503 or times out, the call falls back to LiteLLM with the API key. Cost per post records
-`0` with a `via=cli` marker, so M16 limits aren't fooled. Calls take a few seconds longer.
-
-**Size:** ~½ d, once the server project provides a URL and token.
