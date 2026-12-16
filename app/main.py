@@ -122,7 +122,8 @@ async def health() -> dict[str, str]:
     return {"status": "ok"}
 
 
-_SLIDE_STATUSES = {PostStatus.APPROVED, PostStatus.PUBLISHING, PostStatus.PUBLISHED}
+# Instagram fetches slides only while the post is PUBLISHING; unpublished text stays private.
+_SLIDE_STATUSES = {PostStatus.PUBLISHING, PostStatus.PUBLISHED}
 
 
 @app.get("/media/slide/{post_id}/{n}")

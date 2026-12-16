@@ -312,7 +312,8 @@ async def move(
 async def publish_now(
     post_id: int, brand: Brand = Depends(owner), session: AsyncSession = Depends(get_session)
 ) -> dict[str, Any]:
-    await _own(session, brand, post_id)
+    if (await _own(session, brand, post_id)).status != PostStatus.APPROVED:
+        raise HTTPException(status_code=409, detail="post is not queued")
     if await prefs.mode(session, brand.id) == prefs.LEARNING:
         raise HTTPException(status_code=409, detail="learning mode — nothing publishes")
     post = await publish.publish_by_id(session, brand.id, post_id)

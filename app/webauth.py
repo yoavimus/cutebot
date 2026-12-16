@@ -29,7 +29,7 @@ def _check(fields: Mapping[str, str], key: bytes, now: float | None) -> bool:
     got = fields.pop("hash", "")
     data = "\n".join(f"{k}={v}" for k, v in sorted(fields.items()))
     want = hmac.new(key, data.encode(), hashlib.sha256).hexdigest()
-    if not got or not hmac.compare_digest(want, got):
+    if not got or not hmac.compare_digest(want.encode(), got.encode()):
         return False
     try:
         age = (now if now is not None else time.time()) - int(fields["auth_date"])
@@ -85,6 +85,6 @@ def session_user(cookie: str, secret: str, now: float | None = None) -> int | No
     expires, _, sig = rest.partition(".")
     if not secret or not (uid.isdigit() and expires.isdigit()):
         return None
-    if not hmac.compare_digest(_sig(f"{uid}.{expires}", secret), sig):
+    if not hmac.compare_digest(_sig(f"{uid}.{expires}", secret).encode(), sig.encode()):
         return None
     return int(uid) if int(expires) > (now if now is not None else time.time()) else None

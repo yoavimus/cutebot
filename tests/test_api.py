@@ -96,6 +96,8 @@ def test_init_data_valid_tampered_expired_and_blank_token() -> None:
     unsigned = init_data(token="")
     assert webauth.init_data_user(unsigned, "", now) is None  # a blank token signs nothing
     assert webauth.init_data_user("garbage", TOKEN, now) is None
+    non_ascii = "auth_date=1&hash=%C3%A9"  # must be a 401, not a TypeError 500
+    assert webauth.init_data_user(non_ascii, TOKEN, now) is None
 
 
 async def test_api_rejects_missing_tampered_expired_and_unknown(

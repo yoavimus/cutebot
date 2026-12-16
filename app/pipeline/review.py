@@ -217,6 +217,8 @@ async def apply_edit(
         return post
     edit = (lang, before, text)
     setattr(post, field, text)
+    if post.format == TEXT_CAROUSEL:  # slides/hooks were made from the old text; 📑 remakes them
+        post.format, post.carousel = SINGLE, None
     if post.status == PostStatus.SUGGESTED:
         return await handle_decision(session, brand_id, post_id, "approve", edit=edit)
     session.add(

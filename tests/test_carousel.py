@@ -174,7 +174,7 @@ async def _get(session: AsyncSession, s: Settings, path: str) -> httpx.Response:
         main.app.dependency_overrides.clear()
 
 
-async def test_slide_route_serves_only_queued_carousels(
+async def test_slide_route_serves_only_publishing_carousels(
     session: AsyncSession, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     s = _settings(tmp_path)
@@ -183,7 +183,10 @@ async def test_slide_route_serves_only_queued_carousels(
     _carousel(post)
     await session.commit()
     assert (await _get(session, s, f"/media/slide/{post.id}/1")).status_code == 404
-    post.status = PostStatus.APPROVED
+    post.status = PostStatus.APPROVED  # queued but unpublished: text stays private
+    await session.commit()
+    assert (await _get(session, s, f"/media/slide/{post.id}/1")).status_code == 404
+    post.status = PostStatus.PUBLISHING
     await session.commit()
     ok = await _get(session, s, f"/media/slide/{post.id}/3")
     assert ok.status_code == 200 and ok.headers["content-type"] == "image/jpeg"
@@ -305,3 +308,12 @@ async def test_recover_keeps_children_when_no_parent(session: AsyncSession, tmp_
     await publish.recover_orphaned(session, 1, _Quiet(), _settings(tmp_path))  # type: ignore[arg-type]
     await session.refresh(post)
     assert post.status == PostStatus.APPROVED and post.ig_children == ["c1"]
+
+
+async def test_fix_on_a_carousel_drops_stale_slides(session: AsyncSession, tmp_path: Path) -> None:
+    post = await _post(session, tmp_path, PostStatus.APPROVED)
+    _carousel(post)
+    await session.commit()
+    out = await review.apply_edit(session, 1, post.id, "he", "תאריך מתוקן")
+    assert out is not None and out.caption_he == "תאריך מתוקן"
+    assert out.format == SINGLE and out.carousel is None  # 📑 again remakes slides from the fix
