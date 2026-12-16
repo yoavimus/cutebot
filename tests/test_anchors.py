@@ -9,7 +9,7 @@ import pytest
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app import anchors, brands, llm, prefs, stock
-from app.config import Settings
+from app.config import Settings, get_settings
 from app.models import Anchor, AnchorKind, Post, PostStatus
 from app.notifier.telegram import process_callback, process_message
 from app.pipeline import generate, review
@@ -197,8 +197,13 @@ async def test_generate_attaches_due_anchor(
     async def select_images(*a: object, **k: object) -> list[Path]:
         return [Path("a.jpg"), Path("b.jpg")]
 
+    async def pick_for_anchor(*a: object, **k: object) -> Path:
+        # the real pick needs photos on disk; CI has no stock/ folder
+        return Path(get_settings().stock_images_dir) / "c.jpg"
+
     monkeypatch.setattr(llm, "caption_image", caption)
     monkeypatch.setattr(stock, "select_images", select_images)
+    monkeypatch.setattr(stock, "pick_for_anchor", pick_for_anchor)
     a = await _idea(session, "launch")
     posts = await generate.generate_batch(session, await brands.default(session), n=2)
     assert sorted(seen, key=str) == [None, "launch"]
