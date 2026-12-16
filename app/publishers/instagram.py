@@ -1,4 +1,4 @@
-"""Instagram Graph API publisher — real single-image feed adapter.
+"""Instagram Graph API publisher — real single-image and text-carousel feed adapter.
 
 Two Graph calls plus a poll, keyed by a public image URL (served at ``GET
 /media/{image_ref}``, see ``app.main``) and a long-lived token:
@@ -9,7 +9,9 @@ Two Graph calls plus a poll, keyed by a public image URL (served at ``GET
 
 Idempotency markers (``Post.ig_container_id`` / ``Post.ig_media_id``) are committed
 mid-flight so a crash-restart can tell what already happened — see
-``app.pipeline.publish.recover_orphaned``. See M7_PLAN.md § M7.1/M7.3.
+``app.pipeline.publish.recover_orphaned``. See M7_PLAN.md § M7.1/M7.3. A text carousel
+(CUT-87) adds one ``is_carousel_item`` container per slide (``Post.ig_children``) before
+step 1 makes the ``CAROUSEL`` container; steps 2–3 are the same.
 """
 
 from __future__ import annotations
@@ -23,7 +25,7 @@ from PIL import Image
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import Settings, get_settings
-from app.models import Post
+from app.models import TEXT_CAROUSEL, Post
 from app.publishers.base import PublishResult
 from app.render import image_path, prepare_ig_image, render_full_caption
 
@@ -104,8 +106,58 @@ async def _poll_container(container_id: str, settings: Settings) -> str:
     return "TIMEOUT"
 
 
+async def _carousel_container(
+    session: AsyncSession, post: Post, settings: Settings
+) -> str | None:
+    """Text carousel (CUT-87): one child container per slide, then the CAROUSEL container.
+
+    Each child id is committed to ``ig_children`` as it is created, so a resume after a
+    crash reuses them instead of creating duplicates. Returns an error, or None once
+    ``ig_container_id`` holds the parent.
+    """
+    slides = (post.carousel or {}).get("slides", [])
+    children = list(post.ig_children or [])
+    for n in range(len(children) + 1, len(slides) + 1):
+        body = await _graph_post(
+            f"{settings.instagram_ig_user_id}/media",
+            {
+                "image_url": f"{settings.public_base_url}/media/slide/{post.id}/{n}",
+                "is_carousel_item": "true",
+                "access_token": settings.instagram_access_token,
+            },
+            settings,
+        )
+        if err := _graph_error(body):
+            return f"carousel item {n}: {err}"
+        children.append(str(body["id"]))
+        post.ig_children = list(children)  # a new list: JSON columns don't track mutation
+        await session.commit()
+    for child in children:
+        status = await _poll_container(child, settings)
+        if status != "FINISHED":
+            # expired or broken children are useless to a retry: the next attempt starts over
+            post.ig_children = None
+            await session.commit()
+            return f"carousel item status: {status}"
+    body = await _graph_post(
+        f"{settings.instagram_ig_user_id}/media",
+        {
+            "media_type": "CAROUSEL",
+            "children": ",".join(children),
+            "caption": render_full_caption(post, settings),
+            "access_token": settings.instagram_access_token,
+        },
+        settings,
+    )
+    if err := _graph_error(body):
+        return f"carousel container create: {err}"
+    post.ig_container_id = str(body["id"])
+    await session.commit()
+    return None
+
+
 class InstagramPublisher:
-    """Real Instagram Graph adapter — single-image feed posts."""
+    """Real Instagram Graph adapter — single-image feed posts and text carousels."""
 
     name = "instagram"
 
@@ -117,6 +169,9 @@ class InstagramPublisher:
             logger.error("Instagram validation failed for post %s: %s", post.id, validation_error)
             return PublishResult(network=self.name, ok=False, detail=validation_error)
 
+        if not post.ig_container_id and post.format == TEXT_CAROUSEL:
+            if err := await _carousel_container(session, post, settings):
+                return PublishResult(network=self.name, ok=False, detail=err)
         if not post.ig_container_id:
             body = await _graph_post(
                 f"{settings.instagram_ig_user_id}/media",

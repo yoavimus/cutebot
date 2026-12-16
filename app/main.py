@@ -97,6 +97,29 @@ async def health() -> dict[str, str]:
     return {"status": "ok"}
 
 
+_SLIDE_STATUSES = {PostStatus.APPROVED, PostStatus.PUBLISHING, PostStatus.PUBLISHED}
+
+
+@app.get("/media/slide/{post_id}/{n}")
+async def get_slide(
+    post_id: int, n: int, session: AsyncSession = Depends(get_session)
+) -> Response:
+    """Slide ``n`` (1-based) of a text carousel, rendered on request (CUT-87): Instagram
+    fetches one child image per slide. Only queued or published posts: suggestions stay
+    private until the owner approves them."""
+    settings = get_settings()
+    post = await session.get(Post, post_id)
+    slides = (post.carousel or {}).get("slides", []) if post is not None else []
+    if post is None or post.status not in _SLIDE_STATUSES or not 1 <= n <= len(slides):
+        raise HTTPException(status_code=404, detail="not found")
+    path = render.resolve_media_path(post.image_ref, settings)
+    if path is None:
+        raise HTTPException(status_code=404, detail="not found")
+    return Response(
+        content=render.slide_jpeg(path, slides[n - 1], n, len(slides)), media_type="image/jpeg"
+    )
+
+
 @app.get("/media/{image_ref:path}")
 async def get_media(image_ref: str) -> Response:
     """Serve a stock image as JPEG — the public URL Instagram Graph fetches (M7.2)."""

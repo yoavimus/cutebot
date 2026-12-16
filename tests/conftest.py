@@ -35,7 +35,8 @@ async def session() -> AsyncIterator[AsyncSession]:
 
 @pytest.fixture(autouse=True)
 def _offline_photo_calls(monkeypatch: pytest.MonkeyPatch) -> None:
-    """M12.2 photo calls never reach a provider, even with a key in the local .env."""
+    """M12.2 photo calls and the CUT-87 carousel call never reach a provider, even with a
+    key in the local .env."""
 
     async def describe(path: Path, settings: Settings) -> str:
         return f"desc {path.name}"
@@ -43,5 +44,9 @@ def _offline_photo_calls(monkeypatch: pytest.MonkeyPatch) -> None:
     async def pick(subject: str, photos: list[tuple[str, str]], settings: Settings) -> str | None:
         return photos[0][0] if photos else None
 
+    async def carousel(post: object, settings: Settings) -> object:
+        return llm._stub_carousel(post)  # type: ignore[arg-type]
+
     monkeypatch.setattr(llm, "describe_image", describe)
+    monkeypatch.setattr(llm, "carousel_text", carousel)
     monkeypatch.setattr(llm, "pick_image", pick)

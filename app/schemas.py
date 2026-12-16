@@ -6,7 +6,7 @@ never free text. See DEV_GUIDELINES.
 
 from __future__ import annotations
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 
 class PostSuggestion(BaseModel):
@@ -40,6 +40,25 @@ class PhotoPick(BaseModel):
     """M12.2: the stock photo that best fits an anchor, or None when none fits."""
 
     image_ref: str | None = None
+
+
+SLIDE_MAX = 70
+
+
+class CarouselText(BaseModel):
+    """CUT-87: a post's text as 3–6 Hebrew slides plus a one-line hook per language."""
+
+    slides: list[str] = Field(min_length=3, max_length=6)
+    hook_he: str
+    hook_en: str
+
+    @field_validator("slides")
+    @classmethod
+    def _short(cls, slides: list[str]) -> list[str]:
+        slides = [s.strip() for s in slides]
+        if any(not s or len(s) > SLIDE_MAX for s in slides):
+            raise ValueError(f"every slide must be 1–{SLIDE_MAX} characters")
+        return slides
 
 
 class PostOut(BaseModel):

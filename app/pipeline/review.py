@@ -15,7 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app import anchors, brands, learning, llm, prefs
 from app.config import Settings
-from app.models import Brand, Decision, Feedback, Post, PostStatus
+from app.models import SINGLE, TEXT_CAROUSEL, Brand, Decision, Feedback, Post, PostStatus
 from app.notifier.base import Notifier
 from app.pipeline import queue
 from app.render import image_path
@@ -222,6 +222,27 @@ async def apply_edit(
     session.add(
         Feedback(brand_id=brand_id, post_id=post.id, decision=Decision.APPROVE, **_edit_cols(edit))
     )
+    await session.commit()
+    await session.refresh(post)
+    return post
+
+
+async def set_format(
+    session: AsyncSession, brand_id: int, post_id: int, fmt: str, settings: Settings
+) -> Post | None:
+    """📑 / 🖼 (CUT-87): switch a suggested or approved post between ``single`` and
+    ``text_carousel``. The slide text is made once, on the first switch (one paid text call),
+    and kept; the captions are never touched, so switching back loses nothing.
+
+    Returns the post (unchanged when its status is past review), None when unknown.
+    Raises ``CaptionError`` if the model fails.
+    """
+    post = await own_post(session, brand_id, post_id)
+    if post is None or post.status not in (PostStatus.SUGGESTED, PostStatus.APPROVED):
+        return post
+    if fmt == TEXT_CAROUSEL and post.carousel is None:
+        post.carousel = (await llm.carousel_text(post, settings)).model_dump()
+    post.format = TEXT_CAROUSEL if fmt == TEXT_CAROUSEL else SINGLE
     await session.commit()
     await session.refresh(post)
     return post
