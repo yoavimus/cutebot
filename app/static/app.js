@@ -456,7 +456,13 @@ async function renderBrand() {
         logoutLink())));
 }
 
-function logoutLink() { return null; }
+function logoutLink() {
+  if (initData) return null;  // inside Telegram there is no session to end
+  return h("div", { class: "row chips" }, h("button", { class: "danger", onclick: (e) => act(e.target, async () => {
+    await api("/api/logout", { method: "POST" });
+    location.reload();
+  }) }, "התנתקות"));
+}
 
 // ─────────────────────────────── shell ───────────────────────────────
 
@@ -467,9 +473,24 @@ const TABS = {
   brand: renderBrand,
 };
 
-function showLogin() {
+// Outside Telegram (no initData): the Telegram Login Widget, then a session cookie.
+async function showLogin() {
   $("#tabs").hidden = true;
-  show(h("div", { class: "empty" }, "פתחו את CuteBot מתוך טלגרם."));
+  if (initData) return show(h("div", { class: "empty" }, "החשבון הזה לא מחובר למותג ב-CuteBot."));
+  const box = h("div", { class: "login" });
+  show(h("div", { class: "empty" }, h("h2", {}, "CuteBot"), h("p", {}, "התחברו עם טלגרם כדי לנהל את המותג."), box));
+  const { bot } = await api("/api/login").catch(() => ({}));
+  if (!bot) return box.append(h("p", { class: "hint" }, "ההתחברות לא זמינה כרגע."));
+  window.onTelegramAuth = (user) => api("/api/login", { method: "POST", body: user })
+    .then(() => location.reload())
+    .catch(() => toast("⚠️ החשבון הזה לא מחובר למותג."));
+  const s = document.createElement("script");
+  s.async = true;
+  s.src = "https://telegram.org/js/telegram-widget.js?22";
+  s.dataset.telegramLogin = bot;
+  s.dataset.size = "large";
+  s.dataset.onauth = "onTelegramAuth(user)";
+  box.append(s);
 }
 
 async function go(tab) {
