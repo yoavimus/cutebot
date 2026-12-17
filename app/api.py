@@ -148,17 +148,25 @@ async def me(brand: Brand = Depends(owner)) -> dict[str, Any]:
     }
 
 
+KEPT_SHOWN = 20  # ponytail: newest only; page it if the owner wants the whole archive
+
+
 @router.get("/today")
 async def today(
     brand: Brand = Depends(owner), session: AsyncSession = Depends(get_session)
 ) -> dict[str, Any]:
-    """Open suggestions (newest first) and failed posts."""
+    """Open suggestions, failed posts and the last kept ones (newest first)."""
 
-    async def of(status: PostStatus) -> list[dict[str, Any]]:
+    async def of(status: PostStatus, limit: int | None = None) -> list[dict[str, Any]]:
         q = select(Post).where(Post.brand_id == brand.id, Post.status == status)
-        return [item(p) for p in await session.scalars(q.order_by(Post.id.desc()))]
+        return [item(p) for p in await session.scalars(q.order_by(Post.id.desc()).limit(limit))]
 
-    return {"suggested": await of(PostStatus.SUGGESTED), "failed": await of(PostStatus.FAILED)}
+    return {
+        "learning": await prefs.mode(session, brand.id) == prefs.LEARNING,
+        "suggested": await of(PostStatus.SUGGESTED),
+        "failed": await of(PostStatus.FAILED),
+        "kept": await of(PostStatus.KEPT, KEPT_SHOWN),
+    }
 
 
 class Verdict(BaseModel):

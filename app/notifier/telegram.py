@@ -1793,6 +1793,8 @@ async def process_callback(
         toast = "Post not found"
     elif pre_status in _TERMINAL_CB and pre_status == post.status:
         toast = "Can't change — already published"
+    elif pre_status == post.status == PostStatus.KEPT and decision == "approve":
+        toast = "🎓 Learning mode — switch to 🚀 Live (/mode) to publish"
     elif pre_status == post.status:
         toast = f"Already {post.status}"
     else:

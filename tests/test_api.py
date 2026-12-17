@@ -122,6 +122,7 @@ async def test_today_lists_open_and_failed_newest_first(
     b = await _post(session)
     f = await _post(session, PostStatus.FAILED)
     await _post(session, PostStatus.APPROVED)
+    k = await _post(session, PostStatus.KEPT)
     session.add(Brand(id=2, name="other", telegram_chat_id="77"))
     await session.commit()
     await _post(session, brand_id=2)
@@ -129,6 +130,8 @@ async def test_today_lists_open_and_failed_newest_first(
     assert [p["id"] for p in body["suggested"]] == [b.id, a.id]
     assert [p["id"] for p in body["failed"]] == [f.id]
     assert body["suggested"][0]["image_url"] == "/media/a.jpg"
+    assert [p["id"] for p in body["kept"]] == [k.id]
+    assert body["learning"] is False
 
 
 async def test_verdict_approve_and_reject_with_reason(
