@@ -76,6 +76,8 @@ const VERDICT_LABEL = {
   approved: "✅ אושר — בתור", kept: "📚 נשמר ללמידה", rejected: "❌ נדחה", failed: "⚠️ נכשל",
 };
 
+let learning = false;
+
 function postCard(p) {
   const card = h("article", { class: "card", "data-id": p.id });
   const body = h("div", { class: "body" });
@@ -139,7 +141,11 @@ function postCard(p) {
   };
 
   let main;
-  if (p.status === "failed") {
+  if (p.status === "kept") {
+    main = learning
+      ? h("div", { class: "hint" }, "🎓 מצב למידה — כדי לפרסם, עברו למצב חי בלשונית המותג")
+      : h("div", { class: "row" }, h("button", { class: "primary", onclick: (e) => verdict(e.target, "approve") }, "📤 פרסם בכל זאת"));
+  } else if (p.status === "failed") {
     main = h("div", {}, h("div", { class: "status" }, "⚠️ הפרסום נכשל"), h("div", { class: "row" },
       h("button", { class: "primary", onclick: (e) => act(e.target, async () => {
         const r = await api(`/api/posts/${p.id}/requeue`, { method: "POST" });
@@ -173,6 +179,8 @@ async function renderToday() {
   out.push(h("h2", {}, `ממתינים לאישור (${t.suggested.length})`));
   if (!t.suggested.length) out.push(h("div", { class: "empty" }, "אין הצעות פתוחות 🎉"));
   out.push(...t.suggested.map(postCard));
+  learning = t.learning;
+  if (t.kept.length) out.push(h("h2", {}, "📚 נשמרו ללמידה"), ...t.kept.map(postCard));
   show(...out);
   const b = $("#badge");
   b.textContent = t.suggested.length;

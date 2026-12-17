@@ -176,6 +176,18 @@ async def test_double_tap_already(session: AsyncSession) -> None:
     assert len(notifier.marks) == 2
 
 
+async def test_publish_after_all_in_learning_mode_says_how(session: AsyncSession) -> None:
+    from app import prefs
+
+    await prefs.set(session, 1, prefs.MODE, prefs.LEARNING)
+    posts = await generate.generate_batch(session, await brands.default(session), n=1)
+    notifier = _FakeNotifier()
+    await process_callback(session, notifier, _photo_cb(posts[0].id, "approve"))
+    await process_callback(session, notifier, _photo_cb(posts[0].id, "approve"))
+    assert notifier.toasts[1][1].startswith("🎓 Learning mode")
+    assert posts[0].status == PostStatus.KEPT
+
+
 async def test_unknown_post(session: AsyncSession) -> None:
     notifier = _FakeNotifier()
     await process_callback(session, notifier, _photo_cb(9999, "approve"))
