@@ -227,8 +227,28 @@ async def test_almost_then_retry(
     async def fake_caption(*a: Any, **kw: Any) -> PostSuggestion:
         return PostSuggestion(caption_he="חדש", caption_en="new", visual_concept="v")
 
+    sent: list[int] = []
+    retried: list[tuple[int, int]] = []
+
+    async def fake_send(self: TelegramNotifier, p: Post) -> None:
+        sent.append(p.id)
+
+    async def fake_retried(self: TelegramNotifier, msg: dict, new_id: int) -> None:
+        retried.append((msg["message_id"], new_id))
+
     monkeypatch.setattr(llm, "caption_image", fake_caption)
+    monkeypatch.setattr(TelegramNotifier, "send_suggestion", fake_send)
+    monkeypatch.setattr(TelegramNotifier, "mark_retried", fake_retried)
+    async def fake_edit(self: TelegramNotifier, msg: dict, suffix: str, rows: list) -> None:
+        pass  # the 🤏 Almost card edit
+
+    monkeypatch.setattr(TelegramNotifier, "_edit_card", fake_edit)
+    brand = await session.get(Brand, 1)
+    assert brand is not None
+    brand.telegram_chat_id = "42"
     post = await _post(session)
+    post.tg_card = {"message_id": 555, "photo": True}
+    await session.commit()
     url = f"/api/posts/{post.id}/retry"
     assert (await client.post(url, headers=auth())).status_code == 409  # not an Almost yet
     await client.post(
@@ -238,6 +258,9 @@ async def test_almost_then_retry(
     )
     r = await client.post(url, headers=auth())
     assert r.json()["post"]["caption_he"] == "חדש" and r.json()["post"]["status"] == "suggested"
+    new_id = r.json()["post"]["id"]
+    assert sent == [new_id]  # the new suggestion goes to the chat too
+    assert retried == [(555, new_id)]  # and the old card points at it
 
 
 async def test_requeue_only_failed(client: httpx.AsyncClient, session: AsyncSession) -> None:

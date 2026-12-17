@@ -227,15 +227,21 @@ async def edit(
 
 @router.post("/posts/{post_id}/retry")
 async def retry(
-    post_id: int, brand: Brand = Depends(owner), session: AsyncSession = Depends(get_session)
+    post_id: int,
+    request: Request,
+    brand: Brand = Depends(owner),
+    session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any]:
-    await _own(session, brand, post_id)
+    old = await _own(session, brand, post_id)
     try:
         new = await review.retry(session, brand, post_id, get_settings())
     except CaptionError as exc:
         raise HTTPException(status_code=502, detail=f"retry failed: {exc}") from exc
     if new is None:
         raise HTTPException(status_code=409, detail="only an 🤏 Almost post can be retried")
+    notifier = request.app.state.notifier.for_brand(brand)
+    await review.send_for_review(session, [new], notifier)
+    await notifier.sync_retried(old, new.id)
     return {"post": item(new)}
 
 

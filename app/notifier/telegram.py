@@ -199,10 +199,10 @@ class TelegramNotifier:
             "photo": len(caption) <= _PHOTO_CAPTION_LIMIT,
         }
 
-    async def sync_card(self, post: Post, reason: str | None = None, almost: bool = False) -> None:
-        """Mirror a verdict made outside the chat (mini app) onto the post's review card."""
+    def _card_msg(self, post: Post) -> dict[str, Any] | None:
+        """The post's review card shaped like a callback message, or None if never sent."""
         if not post.tg_card or not self._chat_id or not self._settings.telegram_bot_token:
-            return
+            return None
         photo = post.tg_card["photo"]
         msg: dict[str, Any] = {
             "message_id": post.tg_card["message_id"],
@@ -211,7 +211,17 @@ class TelegramNotifier:
         }
         if photo:
             msg["photo"] = True
-        await self.mark_decided(msg, post, reason, almost)
+        return msg
+
+    async def sync_card(self, post: Post, reason: str | None = None, almost: bool = False) -> None:
+        """Mirror a verdict made outside the chat (mini app) onto the post's review card."""
+        if msg := self._card_msg(post):
+            await self.mark_decided(msg, post, reason, almost)
+
+    async def sync_retried(self, post: Post, new_id: int) -> None:
+        """Mirror a mini-app 🔁 Retry onto the old card."""
+        if msg := self._card_msg(post):
+            await self.mark_retried(msg, new_id)
 
     async def send_message(
         self,
