@@ -174,10 +174,15 @@ class Verdict(BaseModel):
     reason: str | None = None
 
 
+async def _sync_card(request: Request, brand: Brand, post: Post, **kw: Any) -> None:
+    await request.app.state.notifier.for_brand(brand).sync_card(post, **kw)
+
+
 @router.post("/posts/{post_id}/verdict")
 async def verdict(
     post_id: int,
     body: Verdict,
+    request: Request,
     brand: Brand = Depends(owner),
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any]:
@@ -191,6 +196,8 @@ async def verdict(
     assert post is not None
     if body.reason == BAN_REASON and post.status == PostStatus.REJECTED:
         await drive.ban(session, brand.id, post.image_ref)
+    if before != post.status:
+        await _sync_card(request, brand, post, reason=body.reason, almost=body.decision == "almost")
     return {"post": item(post), "changed": before != post.status}
 
 
@@ -203,6 +210,7 @@ class Edit(BaseModel):
 async def edit(
     post_id: int,
     body: Edit,
+    request: Request,
     brand: Brand = Depends(owner),
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any]:
@@ -213,6 +221,7 @@ async def edit(
         raise HTTPException(status_code=409, detail=f"post is {post.status}")
     edited = await review.apply_edit(session, brand.id, post_id, body.lang, body.text.strip())
     assert edited is not None
+    await _sync_card(request, brand, edited)
     return {"post": item(edited)}
 
 
@@ -333,7 +342,10 @@ async def publish_now(
 
 @router.post("/posts/{post_id}/unqueue")
 async def unqueue(
-    post_id: int, brand: Brand = Depends(owner), session: AsyncSession = Depends(get_session)
+    post_id: int,
+    request: Request,
+    brand: Brand = Depends(owner),
+    session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any]:
     """Take a post off the queue the way the /queue row's ❌ Drop does: a reject."""
     post = await _own(session, brand, post_id)
@@ -342,6 +354,7 @@ async def unqueue(
     # ponytail: the ticket says "keep", but /queue's ❌ (drop:<id>) rejects; matched to the chat.
     dropped = await review.handle_decision(session, brand.id, post_id, "reject")
     assert dropped is not None
+    await _sync_card(request, brand, dropped)
     return {"post": item(dropped)}
 
 

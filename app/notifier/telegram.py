@@ -193,6 +193,25 @@ class TelegramNotifier:
                     post.id,
                     resp.json().get("description"),
                 )
+                return
+        post.tg_card = {
+            "message_id": resp.json()["result"]["message_id"],
+            "photo": len(caption) <= _PHOTO_CAPTION_LIMIT,
+        }
+
+    async def sync_card(self, post: Post, reason: str | None = None, almost: bool = False) -> None:
+        """Mirror a verdict made outside the chat (mini app) onto the post's review card."""
+        if not post.tg_card or not self._chat_id or not self._settings.telegram_bot_token:
+            return
+        photo = post.tg_card["photo"]
+        msg: dict[str, Any] = {
+            "message_id": post.tg_card["message_id"],
+            "chat": {"id": self._chat_id},
+            "caption" if photo else "text": _card_body(post, self._settings),
+        }
+        if photo:
+            msg["photo"] = True
+        await self.mark_decided(msg, post, reason, almost)
 
     async def send_message(
         self,
@@ -807,7 +826,7 @@ async def _cmd_generate(
     n = max(n, 1)
     waiting: list[str] = []
     posts = await generate.generate_batch(session, brand, n=n, waiting=waiting)
-    await _rev.send_for_review(posts, notifier)
+    await _rev.send_for_review(session, posts, notifier)
     await notifier.send_message(f"Generated {len(posts)} post(s) — check your review DMs.")
     if warning := await stock.low_stock_message(
         session, brand, settings, len(posts), n, waiting
@@ -1141,7 +1160,8 @@ async def _resend_pending(session: AsyncSession, notifier: TelegramNotifier, bra
     ).all()
     tail = f" — resending the latest {len(latest)}…" if total > len(latest) else " — resending…"
     await notifier.send_message(f"<b>{total} pending post(s)</b>{tail}", html=True)
-    await _rev.send_for_review(list(reversed(latest)), notifier)  # oldest first, newest on top
+    # oldest first, newest on top
+    await _rev.send_for_review(session, list(reversed(latest)), notifier)
 
 
 async def _cmd_distill(
@@ -1774,7 +1794,7 @@ async def process_callback(
         if new is None:
             await notifier.send_message(f"Post #{post_id} isn't an 🤏 Almost — nothing to retry.")
             return
-        await review.send_for_review([new], notifier)
+        await review.send_for_review(session, [new], notifier)
         # after the new card is out: a lost edit only leaves a stale button (answered above)
         await notifier.mark_retried(cb["message"], new.id)
         logger.info("callback post_id=%s action=retry -> #%s", post_id, new.id)

@@ -149,6 +149,10 @@ class Post(Base):
     format: Mapped[str] = mapped_column(String(16), default=SINGLE, server_default=SINGLE)
     carousel: Mapped[dict[str, Any] | None] = mapped_column(JSON, default=None)
 
+    # The review card in the owner's chat ({message_id, photo}), so a verdict made in the
+    # mini app can update it.
+    tg_card: Mapped[dict[str, Any] | None] = mapped_column(JSON, default=None)
+
     batch_id: Mapped[int | None] = mapped_column(ForeignKey("batches.id"), default=None)
     batch: Mapped[Batch | None] = relationship(back_populates="posts")
 

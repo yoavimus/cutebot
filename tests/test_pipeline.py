@@ -102,7 +102,7 @@ async def test_render_full_caption_has_both_languages_and_disclaimer(
 async def test_send_for_review_notifies_each(session: AsyncSession) -> None:
     posts = await generate.generate_batch(session, await brands.default(session), n=2)
     notifier = _RecordingNotifier()
-    await review.send_for_review(posts, notifier)
+    await review.send_for_review(session, posts, notifier)
     assert notifier.sent == [p.id for p in posts]
 
 

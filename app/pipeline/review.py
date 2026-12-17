@@ -23,13 +23,14 @@ from app.render import image_path
 logger = logging.getLogger(__name__)
 
 
-async def send_for_review(posts: Sequence[Post], notifier: Notifier) -> None:
-    """DM every suggestion to the reviewer with Approve/Reject controls."""
+async def send_for_review(session: AsyncSession, posts: Sequence[Post], notifier: Notifier) -> None:
+    """DM every suggestion to the reviewer with Approve/Reject controls; commits the card ids."""
     for post in posts:
         try:
             await notifier.send_suggestion(post)
         except Exception:
             logger.exception("Failed to send post %s for review.", post.id)
+    await session.commit()
 
 
 # EXPIRED is frozen too: a tap on an old card must not revive it (M12.0).

@@ -21,6 +21,7 @@ from app import api, llm, main, webauth
 from app.config import Settings
 from app.db import get_session
 from app.models import BannedImage, Brand, Feedback, Post, PostStatus
+from app.notifier.telegram import TelegramNotifier
 from app.schemas import PostSuggestion
 
 TOKEN = "123:test-token"
@@ -58,6 +59,7 @@ async def client(session: AsyncSession, settings: Settings) -> AsyncIterator[htt
         yield session
 
     main.app.dependency_overrides[get_session] = override
+    main.app.state.notifier = TelegramNotifier(settings)
     transport = httpx.ASGITransport(app=main.app)
     async with httpx.AsyncClient(transport=transport, base_url="https://t") as c:
         yield c
@@ -132,6 +134,30 @@ async def test_today_lists_open_and_failed_newest_first(
     assert body["suggested"][0]["image_url"] == "/media/a.jpg"
     assert [p["id"] for p in body["kept"]] == [k.id]
     assert body["learning"] is False
+
+
+async def test_app_verdict_updates_the_telegram_card(
+    client: httpx.AsyncClient, session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    edits: list[tuple[dict, str]] = []
+
+    async def fake_edit(self: TelegramNotifier, msg: dict, suffix: str, rows: list) -> None:
+        edits.append((msg, suffix))
+
+    monkeypatch.setattr(TelegramNotifier, "_edit_card", fake_edit)
+    brand = await session.get(Brand, 1)
+    assert brand is not None
+    brand.telegram_chat_id = "42"
+    a, b = await _post(session), await _post(session)
+    a.tg_card = {"message_id": 555, "photo": True}
+    await session.commit()
+
+    await client.post(f"/api/posts/{a.id}/verdict", json={"decision": "approve"}, headers=auth())
+    await client.post(f"/api/posts/{b.id}/verdict", json={"decision": "approve"}, headers=auth())
+    assert len(edits) == 1  # b was never sent to the chat
+    msg, suffix = edits[0]
+    assert (msg["message_id"], msg["chat"]["id"], suffix) == (555, "42", "✅ Approved")
+    assert a.caption_he in msg["caption"]
 
 
 async def test_verdict_approve_and_reject_with_reason(
