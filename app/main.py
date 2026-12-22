@@ -226,7 +226,7 @@ async def dev_generate(
     _require_dev()
     brand = await brands.default(session)
     posts = await generate.generate_batch(session, brand)
-    await review.send_for_review(posts, request.app.state.notifier.for_brand(brand))
+    await review.send_for_review(session, posts, request.app.state.notifier.for_brand(brand))
     return {"generated": [_post_summary(p) for p in posts]}
 
 

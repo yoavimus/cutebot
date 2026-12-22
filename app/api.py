@@ -148,17 +148,25 @@ async def me(brand: Brand = Depends(owner)) -> dict[str, Any]:
     }
 
 
+KEPT_SHOWN = 20  # ponytail: newest only; page it if the owner wants the whole archive
+
+
 @router.get("/today")
 async def today(
     brand: Brand = Depends(owner), session: AsyncSession = Depends(get_session)
 ) -> dict[str, Any]:
-    """Open suggestions (newest first) and failed posts."""
+    """Open suggestions, failed posts and the last kept ones (newest first)."""
 
-    async def of(status: PostStatus) -> list[dict[str, Any]]:
+    async def of(status: PostStatus, limit: int | None = None) -> list[dict[str, Any]]:
         q = select(Post).where(Post.brand_id == brand.id, Post.status == status)
-        return [item(p) for p in await session.scalars(q.order_by(Post.id.desc()))]
+        return [item(p) for p in await session.scalars(q.order_by(Post.id.desc()).limit(limit))]
 
-    return {"suggested": await of(PostStatus.SUGGESTED), "failed": await of(PostStatus.FAILED)}
+    return {
+        "learning": await prefs.mode(session, brand.id) == prefs.LEARNING,
+        "suggested": await of(PostStatus.SUGGESTED),
+        "failed": await of(PostStatus.FAILED),
+        "kept": await of(PostStatus.KEPT, KEPT_SHOWN),
+    }
 
 
 class Verdict(BaseModel):
@@ -166,10 +174,15 @@ class Verdict(BaseModel):
     reason: str | None = None
 
 
+async def _sync_card(request: Request, brand: Brand, post: Post, **kw: Any) -> None:
+    await request.app.state.notifier.for_brand(brand).sync_card(post, **kw)
+
+
 @router.post("/posts/{post_id}/verdict")
 async def verdict(
     post_id: int,
     body: Verdict,
+    request: Request,
     brand: Brand = Depends(owner),
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any]:
@@ -183,6 +196,8 @@ async def verdict(
     assert post is not None
     if body.reason == BAN_REASON and post.status == PostStatus.REJECTED:
         await drive.ban(session, brand.id, post.image_ref)
+    if before != post.status:
+        await _sync_card(request, brand, post, reason=body.reason, almost=body.decision == "almost")
     return {"post": item(post), "changed": before != post.status}
 
 
@@ -195,6 +210,7 @@ class Edit(BaseModel):
 async def edit(
     post_id: int,
     body: Edit,
+    request: Request,
     brand: Brand = Depends(owner),
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any]:
@@ -205,20 +221,27 @@ async def edit(
         raise HTTPException(status_code=409, detail=f"post is {post.status}")
     edited = await review.apply_edit(session, brand.id, post_id, body.lang, body.text.strip())
     assert edited is not None
+    await _sync_card(request, brand, edited)
     return {"post": item(edited)}
 
 
 @router.post("/posts/{post_id}/retry")
 async def retry(
-    post_id: int, brand: Brand = Depends(owner), session: AsyncSession = Depends(get_session)
+    post_id: int,
+    request: Request,
+    brand: Brand = Depends(owner),
+    session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any]:
-    await _own(session, brand, post_id)
+    old = await _own(session, brand, post_id)
     try:
         new = await review.retry(session, brand, post_id, get_settings())
     except CaptionError as exc:
         raise HTTPException(status_code=502, detail=f"retry failed: {exc}") from exc
     if new is None:
         raise HTTPException(status_code=409, detail="only an 🤏 Almost post can be retried")
+    notifier = request.app.state.notifier.for_brand(brand)
+    await review.send_for_review(session, [new], notifier)
+    await notifier.sync_retried(old, new.id)
     return {"post": item(new)}
 
 
@@ -325,7 +348,10 @@ async def publish_now(
 
 @router.post("/posts/{post_id}/unqueue")
 async def unqueue(
-    post_id: int, brand: Brand = Depends(owner), session: AsyncSession = Depends(get_session)
+    post_id: int,
+    request: Request,
+    brand: Brand = Depends(owner),
+    session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any]:
     """Take a post off the queue the way the /queue row's ❌ Drop does: a reject."""
     post = await _own(session, brand, post_id)
@@ -334,6 +360,7 @@ async def unqueue(
     # ponytail: the ticket says "keep", but /queue's ❌ (drop:<id>) rejects; matched to the chat.
     dropped = await review.handle_decision(session, brand.id, post_id, "reject")
     assert dropped is not None
+    await _sync_card(request, brand, dropped)
     return {"post": item(dropped)}
 
 

@@ -200,7 +200,7 @@ def build_scheduler(
                     to_owner = notifier.for_brand(brand)
                     waiting: list[str] = []
                     posts = await generate.generate_batch(session, brand, waiting=waiting)
-                    await review.send_for_review(posts, to_owner)
+                    await review.send_for_review(session, posts, to_owner)
                     warning = await stock.low_stock_message(
                         session, brand, settings, len(posts), settings.batch_size, waiting
                     )
