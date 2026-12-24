@@ -218,6 +218,7 @@ async def apply_edit(
         return post
     edit = (lang, before, text)
     setattr(post, field, text)
+    _drop_ig_upload(post)
     if post.format == TEXT_CAROUSEL:  # slides/hooks were made from the old text; 📑 remakes them
         post.format, post.carousel = SINGLE, None
     if post.status == PostStatus.SUGGESTED:
@@ -228,6 +229,12 @@ async def apply_edit(
     await session.commit()
     await session.refresh(post)
     return post
+
+
+def _drop_ig_upload(post: Post) -> None:
+    # A requeued post can still hold a container built from its old caption/format;
+    # publishing that would post the old content, so new content means a new upload.
+    post.ig_container_id, post.ig_children = None, None
 
 
 async def set_format(
@@ -245,7 +252,10 @@ async def set_format(
         return post
     if fmt == TEXT_CAROUSEL and post.carousel is None:
         post.carousel = (await llm.carousel_text(post, settings)).model_dump()
-    post.format = TEXT_CAROUSEL if fmt == TEXT_CAROUSEL else SINGLE
+    new = TEXT_CAROUSEL if fmt == TEXT_CAROUSEL else SINGLE
+    if new != post.format:
+        post.format = new
+        _drop_ig_upload(post)
     await session.commit()
     await session.refresh(post)
     return post

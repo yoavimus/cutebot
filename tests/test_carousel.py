@@ -317,3 +317,19 @@ async def test_fix_on_a_carousel_drops_stale_slides(session: AsyncSession, tmp_p
     out = await review.apply_edit(session, 1, post.id, "he", "תאריך מתוקן")
     assert out is not None and out.caption_he == "תאריך מתוקן"
     assert out.format == SINGLE and out.carousel is None  # 📑 again remakes slides from the fix
+
+
+async def test_new_content_drops_a_requeued_posts_old_ig_upload(
+    session: AsyncSession, tmp_path: Path
+) -> None:
+    post = await _post(session, tmp_path, PostStatus.APPROVED)
+    _carousel(post)
+    post.ig_container_id, post.ig_children = "old-parent", ["old-child"]
+    await session.commit()
+    out = await review.set_format(session, 1, post.id, SINGLE, _settings(tmp_path))
+    assert out is not None and (out.ig_container_id, out.ig_children) == (None, None)
+
+    post.ig_container_id = "old-single"
+    await session.commit()
+    out = await review.apply_edit(session, 1, post.id, "he", "כיתוב חדש")
+    assert out is not None and out.ig_container_id is None
