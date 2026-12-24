@@ -63,11 +63,14 @@ function confirmBox(text) {
   return Promise.resolve(window.confirm(text));
 }
 
-async function act(btn, fn) {
+// busy: label shown while a slow call (a model call, a Drive sync) runs, so a tap never looks dead
+async function act(btn, fn, busy) {
+  const label = btn.textContent;
   btn.disabled = true;
+  if (busy) btn.textContent = busy;
   try { return await fn(); }
   catch (e) { if (e instanceof Unauthorized) showLogin(); else toast("⚠️ " + e.message); }
-  finally { btn.disabled = false; }
+  finally { btn.disabled = false; if (busy && btn.isConnected) btn.textContent = label; }
 }
 
 // ─────────────────────────────── Today ───────────────────────────────
@@ -102,7 +105,7 @@ function postCard(p) {
         card.before(postCard(n.post));
         controls.replaceChildren(h("div", { class: "status" }, `🔁 → #${n.post.id}`));
         refreshBadge();
-      }) }, "🔁 נסה שוב");
+      }, "⏳ כותב גרסה חדשה…") }, "🔁 נסה שוב");
       controls.replaceChildren(h("div", { class: "status" }, "🤏 כמעט"), h("div", { class: "row" }, retry));
       refreshBadge();
     } else done(r.post);
@@ -343,7 +346,7 @@ async function renderLibrary() {
           }) }, "קשר"),
           dr.folder_id ? h("button", { class: "primary", onclick: (e) => act(e.target, async () => {
             const r = await api("/api/drive/sync", { method: "POST" }); toast(r.message); go("library");
-          }) }, "🔄 סנכרן עכשיו") : null);
+          }, "⏳ מסנכרן…") }, "🔄 סנכרן עכשיו") : null);
       })(),
     ]));
 
@@ -397,9 +400,10 @@ async function renderBrand() {
   }) }, "שמור");
   const distillBtn = h("button", { onclick: (e) => act(e.target, async () => {
     if (!(await confirmBox("להציע עדכון לטקסט המותג לפי המשוב האחרון? (קריאה בתשלום למודל)"))) return;
-    e.target.textContent = "⏳ חושב…";
-    const r = await api("/api/brand/distill", { method: "POST" });
-    e.target.textContent = "✨ הצע עדכון (distill)";
+    e.target.textContent = "⏳ חושב…";  // after the confirm, so not via act's busy label
+    let r;
+    try { r = await api("/api/brand/distill", { method: "POST" }); }
+    finally { e.target.textContent = "✨ הצע עדכון (distill)"; }
     if (r.message) return toast(r.message);
     const answer = (action) => (ev) => act(ev.target, async () => {
       const a = await api(`/api/brand/distill/${r.token}/${action}`, { method: "POST" });
