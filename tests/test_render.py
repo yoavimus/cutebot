@@ -34,3 +34,18 @@ def test_in_spec_only_downscaled_not_padded() -> None:
 def test_small_in_spec_image_not_upscaled() -> None:
     out = prepare_ig_image(Image.new("RGB", (200, 200)))
     assert out.size == (200, 200)  # never enlarge; publisher rejects <320 separately
+
+
+def test_exif_rotated_phone_photo_is_served_upright() -> None:
+    import io
+
+    from PIL import Image as Img
+
+    src = Img.new("RGB", (1600, 1200))  # pixels stored landscape…
+    exif = src.getexif()
+    exif[0x0112] = 6  # …tagged "rotate 90° CW", so it's really a portrait shot
+    buf = io.BytesIO()
+    src.save(buf, format="JPEG", exif=exif)
+    with Img.open(io.BytesIO(buf.getvalue())) as img:
+        w, h = prepare_ig_image(img).size
+    assert h > w
