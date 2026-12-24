@@ -166,7 +166,7 @@ def load_image_b64(path: Path, max_edge: int = 1568) -> tuple[str, str]:
     vision long-edge; larger just burns tokens without adding detail.
     """
     with Image.open(path) as img:
-        img = img.convert("RGB")
+        img = (ImageOps.exif_transpose(img) or img).convert("RGB")
         img.thumbnail((max_edge, max_edge))  # shrinks only, preserves aspect
         buf = io.BytesIO()
         img.save(buf, format="JPEG", quality=85)
@@ -211,7 +211,8 @@ async def register(
     if path.suffix.lower() in _HEIC:
         jpeg = unique_path(path.parent, path.stem + ".jpg")
         with Image.open(path) as img:
-            img.convert("RGB").save(jpeg, format="JPEG", quality=92)
+            upright = ImageOps.exif_transpose(img) or img
+            upright.convert("RGB").save(jpeg, format="JPEG", quality=92)
         path.unlink()
         path = jpeg
     ref = path.name if not brand.stock_prefix else f"{brand.stock_prefix.rstrip('/')}/{path.name}"

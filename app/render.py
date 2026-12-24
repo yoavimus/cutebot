@@ -31,7 +31,7 @@ def prepare_ig_image(img: Image.Image) -> Image.Image:
     Serving through this means posts never fail on width/aspect — the only thing left
     for the publisher to reject is an image so small it stays under 320px after fitting.
     """
-    img = img.convert("RGB")
+    img = (ImageOps.exif_transpose(img) or img).convert("RGB")  # phone photos lie sideways
     w, h = img.size
     aspect = w / h
     target = min(max(aspect, _IG_MIN_ASPECT), _IG_MAX_ASPECT)
